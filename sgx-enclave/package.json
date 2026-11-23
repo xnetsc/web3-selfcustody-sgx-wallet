@@ -11,7 +11,7 @@
   "license": "ISC",
   "description": "SGX based enclave server",
   "dependencies": {
-    "@xnetx/raft-hlc-sync": "^0.0.1",
+    "@xnetx/raft-hlc-sync": "^0.0.2",
     "@simplewebauthn/server": "^10.0.1",
     "@xnetx/sgx-ra-tls-verify": "^0.0.1",
     "better-sqlite3": "^11.0.0",
