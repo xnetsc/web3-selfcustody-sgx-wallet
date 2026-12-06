@@ -271,7 +271,7 @@ async function main() {
   // 扩展位；证书文件仍写回同一路径，私钥换成内存中的 ML-DSA 钥
   // 匙。身份钥匙不在、或生成失败（运行时不认 ML-DSA）时保留启动
   // 器证书——那种节点拿不出内嵌 PQC 声明，过不了任何 PQC 对端的
-  // 声明门（见 SyncManager 声明门），只能等条件具备。
+  // 证书声明验证，只能等条件具备。
   let ratlsKeyPem = null;
   if (ratlsCertPath && !pqcIdentity.hasIdentityKey()) {
     console.log('[SGX Enclave] RA-TLS: no PQC identity key pair from initialization, keeping launcher certificate');

@@ -163,47 +163,42 @@ export class PqcIdentity {
       || (typeof deps.connectionManager?.getDatabase === 'function' ? deps.connectionManager.getDatabase() : null)
       || deps.connectionManager?.db
       || null;
-    this._prepare = rawDb ? rawDb.prepare.bind(rawDb) : null;
-    this._exec = rawDb ? rawDb.exec.bind(rawDb) : null;
+    if (!rawDb) {
+      // 身份钥匙必须落本地库：没有库句柄是接线错误，当场报错，
+      // 不造一把只在进程内有效的临时钥匙顶替。
+      throw new Error('PqcIdentity requires a database handle (deps.db or deps.connectionManager)');
+    }
+    this._prepare = rawDb.prepare.bind(rawDb);
+    this._exec = rawDb.exec.bind(rawDb);
     this._measurementProvider = deps.measurementProvider || readSelfMeasurement;
     this._quoteProvider = deps.quoteProvider || getAttestationQuote;
     this._secretKey = null;
     this._publicKey = null;
     this._identityQuote = null;
-    if (this._exec) {
-      this._exec(`CREATE TABLE IF NOT EXISTS pqc_identity (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        secret_key BLOB NOT NULL,
-        public_key BLOB NOT NULL,
-        created_at TEXT NOT NULL
-      )`);
-    }
+    this._exec(`CREATE TABLE IF NOT EXISTS pqc_identity (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      secret_key BLOB NOT NULL,
+      public_key BLOB NOT NULL,
+      created_at TEXT NOT NULL
+    )`);
   }
 
   /** 加载已有钥匙；没有则首次生成并立即落盘（落盘后才可用） */
   ensureKey() {
     if (this._secretKey) return;
-    if (this._prepare) {
-      const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
-      if (row) {
-        this._secretKey = row.secret_key;
-        this._publicKey = row.public_key;
-        return;
-      }
-    }
-    const { publicKey, secretKey } = ml_dsa65.keygen();
-    if (this._prepare) {
-      this._prepare(
-        'INSERT OR IGNORE INTO pqc_identity (id, secret_key, public_key, created_at) VALUES (1, ?, ?, ?)'
-      ).run(secretKey, publicKey, new Date().toISOString());
-      const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
+    const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
+    if (row) {
       this._secretKey = row.secret_key;
       this._publicKey = row.public_key;
-    } else {
-      // 无本地库（纯内存运行）：仅本次进程内有效
-      this._secretKey = secretKey;
-      this._publicKey = publicKey;
+      return;
     }
+    const { publicKey, secretKey } = ml_dsa65.keygen();
+    this._prepare(
+      'INSERT OR IGNORE INTO pqc_identity (id, secret_key, public_key, created_at) VALUES (1, ?, ?, ?)'
+    ).run(secretKey, publicKey, new Date().toISOString());
+    const stored = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
+    this._secretKey = stored.secret_key;
+    this._publicKey = stored.public_key;
     console.log('[PqcIdentity] PQC identity key ready (ML-DSA-65)');
   }
 
@@ -215,13 +210,11 @@ export class PqcIdentity {
    */
   hasIdentityKey() {
     if (this._secretKey && this._publicKey) return true;
-    if (this._prepare) {
-      const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
-      if (row) {
-        this._secretKey = row.secret_key;
-        this._publicKey = row.public_key;
-        return true;
-      }
+    const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
+    if (row) {
+      this._secretKey = row.secret_key;
+      this._publicKey = row.public_key;
+      return true;
     }
     return false;
   }
