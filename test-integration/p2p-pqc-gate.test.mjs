@@ -1,10 +1,11 @@
 /**
- * PQC 声明门端到端测试 —— 两个真实 SyncManager（WSS）+ 真实 PqcIdentity
+ * PQC 证书声明验证端到端测试 —— 两个真实 SyncManager（WSS）+ 真实 PqcIdentity
  *
- * 强制模式下注入 PQC 身份与合约客户端后，注册前的身份验证改走 PQC
- * 声明：声明只内嵌在证书里（原 Quote 的扩展位），握手后验对端证书
- * 内嵌的声明（验签 + 绑定证书公钥哈希 + 合约生效登记比对），通过
- * 才注册；对端证书没有内嵌 PQC 声明即拒绝，声明以消息发来不算。
+ * 节点持有 PQC 身份钥匙时，注册前的证书验证（原 Quote 验证的位置）
+ * 改验 PQC 声明：声明只内嵌在证书里（原 Quote 的扩展位），握手后验
+ * 对端证书内嵌的声明（验签 + 绑定证书公钥哈希 + 合约生效登记比
+ * 对），通过才注册；对端证书没有内嵌 PQC 声明即拒绝，声明以消息
+ * 发来不算。
  *   场景 1：登记齐全 → 双向注册成功（peer 出现在对方的连接表里）
  *   场景 2：登记缺失（合约查不到生效条目）→ 双方都不注册，连接关闭
  *
@@ -19,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SyncManager } from '../sgx-enclave/src/sync/sync-manager.js';
 import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
-import { generatePqcRatlsCertificate } from '../sgx-enclave/src/modules/pqc/ratls-cert.js';
+import { generatePqcRatlsCertificate, extractEmbeddedDeclaration } from '../sgx-enclave/src/modules/pqc/ratls-cert.js';
 
 const require_fn = createRequire(import.meta.url);
 const Database = require_fn('../sgx-enclave/node_modules/better-sqlite3');
@@ -101,7 +102,7 @@ async function waitFor(fn, timeoutMs) {
   return fn();
 }
 
-test('PQC gate: both nodes register when the registry has their active entries', async () => {
+test('PQC cert verification: both nodes register when the registry has their active entries', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
@@ -109,7 +110,7 @@ test('PQC gate: both nodes register when the registry has their active entries',
   const a = await makeNode({ which: 'A', port: 3391, peerUrls: [], registry, identity: idA });
   const b = await makeNode({ which: 'B', port: 3392, peerUrls: ['wss://127.0.0.1:3391'], registry, identity: idB });
   try {
-    assert.ok(a._ownEmbeddedDeclaration && b._ownEmbeddedDeclaration, 'both certs carry embedded declarations');
+    assert.ok(extractEmbeddedDeclaration(a._cert) && extractEmbeddedDeclaration(b._cert), 'both certs carry embedded declarations');
     await a.start();
     await b.start();
     const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
@@ -120,7 +121,7 @@ test('PQC gate: both nodes register when the registry has their active entries',
   }
 });
 
-test('PQC gate: no registration when the registry has no active entry', async () => {
+test('PQC cert verification: no registration when the registry has no active entry', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, false);
@@ -137,14 +138,12 @@ test('PQC gate: no registration when the registry has no active entry', async ()
   }
 });
 
-test('PQC gate: identity present but no contract client — gate is broken and rejects instead of falling back to Quote verification', async () => {
+test('PQC cert verification: identity present but no contract client — declaration verification fails closed instead of falling back to Quote verification', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const a = await makeNode({ which: 'A', port: 3395, peerUrls: [], registry: null, identity: idA });
   const b = await makeNode({ which: 'B', port: 3396, peerUrls: ['wss://127.0.0.1:3395'], registry: null, identity: idB });
   try {
-    assert.equal(a._pqcGateBroken, true);
-    assert.equal(b._pqcGateBroken, true);
     await a.start();
     await b.start();
     await sleep(3000);
@@ -155,7 +154,7 @@ test('PQC gate: identity present but no contract client — gate is broken and r
   }
 });
 
-test('PQC gate: mandatory whenever an identity exists, even with allowNonRaTls=true — registers with complete registry', async () => {
+test('PQC cert verification: mandatory whenever an identity exists, even with allowNonRaTls=true — registers with complete registry', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
@@ -172,7 +171,7 @@ test('PQC gate: mandatory whenever an identity exists, even with allowNonRaTls=t
   }
 });
 
-test('PQC gate: allowNonRaTls=true does not bypass the gate — no registration when the registry lacks entries', async () => {
+test('PQC cert verification: allowNonRaTls=true does not bypass declaration verification — no registration when the registry lacks entries', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, false);
@@ -189,7 +188,7 @@ test('PQC gate: allowNonRaTls=true does not bypass the gate — no registration 
   }
 });
 
-test('PQC gate: after registration, pin-check completes over the TLS channel', async () => {
+test('PQC cert verification: after registration, pin-check completes over the TLS channel', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
@@ -235,7 +234,7 @@ test('TLS layer: with PQC certificates the handshake negotiates the hybrid PQ gr
   }
 });
 
-test('PQC gate: a declaration sent as a message does not authenticate — the proof must be embedded in the certificate', async () => {
+test('PQC cert verification: a declaration sent as a message does not authenticate — the proof must be embedded in the certificate', async () => {
   const { WebSocket } = require_fn('../sgx-enclave/node_modules/ws');
   const { generateKemKeyPair } = await import('../sgx-enclave/src/modules/key-management/ecdh.js');
   const idA = makeIdentity('A');
@@ -273,15 +272,15 @@ test('PQC gate: a declaration sent as a message does not authenticate — the pr
   }
 });
 
-test('PQC gate (mixed certs): PQC cert node refuses an ECDSA cert peer — no downgrade', async () => {
+test('PQC cert verification (mixed certs): PQC cert node refuses an ECDSA cert peer — no downgrade', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
   const a = await makeNode({ which: 'A', port: 3415, peerUrls: [], registry, identity: idA });
   const b = await makeNode({ which: 'B', port: 3416, peerUrls: ['wss://127.0.0.1:3415'], registry, identity: idB, legacyCert: true });
   try {
-    assert.ok(a._ownEmbeddedDeclaration, 'A has a PQC cert');
-    assert.equal(b._ownEmbeddedDeclaration, null, 'B has an ECDSA cert');
+    assert.ok(extractEmbeddedDeclaration(a._cert), 'A has a PQC cert');
+    assert.equal(extractEmbeddedDeclaration(b._cert), null, 'B has an ECDSA cert');
     await a.start();
     await b.start();
     // B 的身份登记齐全，但 B 的证书里没有内嵌 PQC 声明 →

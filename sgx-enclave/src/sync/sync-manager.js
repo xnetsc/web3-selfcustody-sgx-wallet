@@ -45,8 +45,6 @@ function certPublicKeyHash(certPemOrDer) {
     return createHash('sha256').update(spki).digest('hex');
 }
 
-const ATTESTATION_GATE_TIMEOUT_MS = 15000;
-
 // 密钥交换不在这里管：「只许 PQC、不许降级」由证书本身保证——
 // 节点建的是 ML-DSA 的 PQC 证书，能承载这种证书的 TLS 栈（Open
 // SSL 3.5+）默认就协商混合组 X25519MLKEM768，通道密钥由握手派
@@ -142,39 +140,11 @@ export class SyncManager {
         this._ratlsMandatory = !!(this._cert && this._key &&
             this.raTlsOptions && !this.raTlsOptions.allowNonRaTls);
 
-        // PQC 声明门：只要本节点持有 PQC 身份，RA-TLS 连接上的注册前
-        // 身份验证就必走 PQC 声明，与 allowNonRaTls 无关——有 PQC 时
-        // 它在 RA-TLS 里不是可选的：声明只内嵌在证书里（原 Quote 的
-        // 扩展位），RA-TLS 里没有以消息发声明这回事；握手后验对端证
-        // 书内嵌的声明（验签 + 合约生效登记比对度量与公钥），对端证
-        // 书里没有内嵌 PQC 声明即拒绝。声明验过即完成注册；连接的
-        // 机密性由 TLS 握手协商的混合组密钥交换提供（协议栈的事，
-        // 应用层不另做）。没有 PQC 身份时才走原 Quote 验证。
-        // 门武装不起来（缺合约客户端查不了登记、证书公钥哈希算不出）
-        // 时不回落到 Quote 验证，门直接拒绝一切注册（fail-closed，见
-        // _makeAttestationGate 对 _pqcGateBroken 的处理）。
+        // PQC 身份：走不走 PQC 只看初始化时确立的那对身份钥匙在不
+        // 在——在，对端证书认证在 _verifyPeerCert 里验内嵌 PQC 声
+        // 明；不在，走原 Quote 验证。注册前验证仍是原有的一道
+        // （验过才注册、验证前消息缓冲补发），不另设门。
         this.pqcIdentity = options.pqcIdentity || null;
-        this._pqcGateRequired = !!this.pqcIdentity;
-        this._pqcGateEnabled = this._pqcGateRequired;
-        this._pqcGateBroken = false;
-        this._ownCertPubKeyHash = null;
-        if (this._pqcGateRequired && !this._contractClient) {
-            this._pqcGateBroken = true;
-            console.error('[SyncManager] PQC attestation required but contract client unavailable: peer registration will be rejected');
-        }
-        if (this._pqcGateEnabled && !this._pqcGateBroken && this._cert) {
-            try {
-                this._ownCertPubKeyHash = certPublicKeyHash(this._cert);
-            } catch (err) {
-                console.error('[SyncManager] Failed to hash own certificate public key:', err.message);
-                this._pqcGateBroken = true;
-            }
-        }
-        // 本端证书内嵌的声明（PQC 证书才有）：对端的门从证书本身读
-        // 它，本字段只作本端自查。逐连接的判定在 _beginGateExchange：
-        // 只看对端证书内嵌内容的类型——是 PQC 声明才验，不是（Quote
-        // 或没有）直接拒绝，本机有 PQC、对方不给 PQC 就失败。
-        this._ownEmbeddedDeclaration = this._cert ? extractEmbeddedDeclaration(this._cert) : null;
 
         // ===== 创建 SyncEngine（核心算法引擎）=====
         const dbAdapter = createSQLiteAdapter(options.db);
@@ -562,19 +532,6 @@ export class SyncManager {
                 };
                 this._httpsServer = https.createServer(httpsOptions);
                 this._httpsServer.on('secureConnection', (tlsSocket) => {
-                    if (this._pqcGateEnabled) {
-                        // PQC 声明门：注册等对端证书内嵌声明验过且门内
-                        // 会话建立（gate settle）；失败/超时随套接字销毁，
-                        // 缓冲消息一并丢弃
-                        const gate = this._makeAttestationGate();
-                        tlsSocket._pqcGate = gate;
-                        tlsSocket._ratlsVerifyPromise = gate.promise;
-                        gate.promise.catch((err) => {
-                            console.error('[SyncManager] Inbound PQC attestation failed:', err.message);
-                            tlsSocket.destroy();
-                        });
-                        return;
-                    }
                     const verifyPromise = this._verifyPeerCert(tlsSocket, 'client');
                     if (this._ratlsMandatory) {
                         // 强制验证模式：把验证 Promise 留给 wss connection
@@ -644,16 +601,9 @@ export class SyncManager {
                     doRegister();
                 }
 
-                // PQC 声明门：连接一建立就开门（注册前就要办——对端的
-                // 门也在等；门不承载业务数据）
-                if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) this._beginGateExchange(ws, req.socket._pqcGate, req.socket);
-
                 ws.on('message', (data) => {
                     if (!registered) {
                         // 未注册：只缓冲不处理（上限防未验证对端灌满内存）
-                        if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) {
-                            const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
-                        }
                         if (earlyMessages.length < 1024) earlyMessages.push(data);
                         return;
                     }
@@ -675,9 +625,14 @@ export class SyncManager {
         });
     }
 
-    // 原 RA-TLS 证书 Quote 验证：本节点持有 PQC 身份时走不到这里（声明
-    // 门必选，见构造函数）。此路径保留不删，只在无 PQC 身份时使用；
-    // 待 SGX 证明自身支持 PQC 后，可在此重新启用证书证明验证。
+    // RA-TLS 证书认证——连接回调里唯一的非 TLS 逻辑，注册等它通过
+    // 的语义与原 Quote 验证一致（验过才注册、验证前消息缓冲补发）。
+    // 按本节点持有的证明形态分流，只看初始化确立的 PQC 身份钥匙在
+    // 不在：在——验对端证书内嵌的 PQC 声明（签名有效、绑定哈希等
+    // 于对端证书公钥哈希本身、与原 Quote 以 REPORTDATA 绑证书公钥
+    // 同位、度量与公钥与合约生效登记逐字一致；对端证书没有内嵌
+    // PQC 声明即失败，合约客户端缺失同样失败，不回落）；不在——
+    // 走原 Quote 验证（verifier）。
     async _verifyPeerCert(tlsSocket, role) {
         const peerCert = tlsSocket.getPeerCertificate(true);
         if (!peerCert || !peerCert.subject) {
@@ -686,72 +641,24 @@ export class SyncManager {
             }
             return;
         }
+        if (this.pqcIdentity && this.pqcIdentity.hasIdentityKey()) {
+            const embedded = peerCert.raw ? extractEmbeddedDeclaration(peerCert.raw) : null;
+            if (!embedded) {
+                throw new Error('peer certificate does not carry a PQC declaration');
+            }
+            if (!this._contractClient) {
+                throw new Error('contract client unavailable for PQC declaration verification');
+            }
+            const ok = await verifyDeclarationWithRegistry(embedded, this._contractClient, certPublicKeyHash(peerCert.raw));
+            if (!ok) {
+                throw new Error('PQC declaration verification failed for ' + role);
+            }
+            return;
+        }
         if (!this.verifier) return;
         const result = await this.verifier.verify(peerCert, role);
         if (!result.valid) {
             throw new Error('RA-TLS verification failed for ' + role + ': ' + result.reason);
-        }
-    }
-
-    // ========== PQC 声明门（取代 Quote 验证） ==========
-
-    /**
-     * 声明门的 deferred：注册流程等它的结果；超时未验过即拒绝。
-     * resolve/reject 后再到的结果是 no-op（Promise 语义）。
-     */
-    _makeAttestationGate() {
-        let resolve, reject;
-        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-        const gate = { promise, resolve, reject };
-        if (this._pqcGateBroken) {
-            // 门必选但武装不起来：不回落 Quote 验证，直接拒绝注册
-            reject(new Error('PQC attestation unavailable on this node'));
-            return gate;
-        }
-        setTimeout(() => reject(new Error('PQC attestation timed out')), ATTESTATION_GATE_TIMEOUT_MS);
-        return gate;
-    }
-
-    /**
-     * 门的开场：连接一建立就调用。认证类型只有两种——远程证明与
-     * PQC 声明——按对端证书内嵌内容的类型分流：内嵌的是 PQC 声
-     * 明就验它（声明只内嵌在证书里，RA-TLS 没有以消息发声明这回
-     * 事）；内嵌的不是 PQC 声明（是 Quote 或没有）直接拒绝——本
-     * 机有 PQC，被认证的对方不给 PQC 就认证失败。
-     */
-    _beginGateExchange(ws, gate, tlsSocket) {
-        try {
-            const peerCert = tlsSocket && typeof tlsSocket.getPeerCertificate === 'function'
-                ? tlsSocket.getPeerCertificate(true) : null;
-            const peerEmbedded = peerCert && peerCert.raw ? extractEmbeddedDeclaration(peerCert.raw) : null;
-            if (!peerEmbedded) {
-                console.error('[SyncManager] Peer certificate carries no PQC declaration: rejecting');
-                gate.reject(new Error('peer certificate does not carry a PQC declaration'));
-                return;
-            }
-            gate.peerCertPubKeyHash = certPublicKeyHash(peerCert.raw);
-            this._verifyEmbeddedDeclaration(gate, peerEmbedded);
-        } catch (err) {
-            gate.reject(err);
-        }
-    }
-
-    /**
-     * 验对端证书里嵌的声明：签名有效、绑定哈希等于对端证书公钥哈
-     * 希本身（与原 Quote 以 REPORTDATA 绑证书公钥同位）、度量与公
-     * 钥与合约生效登记逐字一致。合约读不到按拒绝处理。认证只认这
-     * 道门，不看 TLS 协商出了什么组——密钥交换是协议栈在握手里做
-     * 的事，不构成认证条件。
-     */
-    async _verifyEmbeddedDeclaration(gate, embedded) {
-        try {
-            const ok = await verifyDeclarationWithRegistry(embedded, this._contractClient, gate.peerCertPubKeyHash);
-            if (!ok) throw new Error('embedded declaration does not verify against the contract registry');
-            gate.declVerified = true;
-            gate.peerDeclaration = embedded;
-            gate.resolve();
-        } catch (err) {
-            gate.reject(err);
         }
     }
 
@@ -801,22 +708,7 @@ export class SyncManager {
             ws.on('open', () => {
                 console.log('[SyncManager] Connected to peer: ' + url);
 
-                if (this._pqcGateEnabled) {
-                    // PQC 声明门：完成注册等对端证书内嵌声明验过
-                    const gate = this._makeAttestationGate();
-                    ws._pqcGate = gate;
-                    this._beginGateExchange(ws, gate, ws._socket);
-                    gate.promise.then(() => {
-                        this._finishOutboundConnect(url, ws);
-                        flushEarlyMessages();
-                    }).catch((err) => {
-                        console.error('[SyncManager] Outbound PQC attestation failed for ' + url + ':', err.message);
-                        ws.close();
-                    });
-                    return;
-                }
-
-                if (this._cert && this._key && this.verifier) {
+                if (this._cert && this._key && (this.verifier || (this.pqcIdentity && this.pqcIdentity.hasIdentityKey()))) {
                     const rawSocket = ws._socket;
                     if (rawSocket && typeof rawSocket.getPeerCertificate === 'function') {
                         this._verifyPeerCert(rawSocket, 'server').then(() => {
@@ -841,9 +733,6 @@ export class SyncManager {
             ws.on('message', (data) => {
                 if (!ws._finishedConnect) {
                     // 未完成注册：只缓冲不处理
-                    if (this._pqcGateEnabled && ws._pqcGate && ws._socket) {
-                        const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
-                    }
                     if (earlyMessages.length < 1024) earlyMessages.push(data);
                     return;
                 }

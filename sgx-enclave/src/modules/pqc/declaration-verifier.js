@@ -6,8 +6,8 @@
  * 2. 该公钥在合约上有一条生效状态的身份登记；
  * 3. 声明中的度量与登记条目逐字相等。
  * 任一不满足即拒绝；合约读不到时 getActiveEnclaveIdentity 抛错，调用方
- * 按 fail-closed 处理（拒绝）。HTTP 应答校验与节点间同步的声明门共用
- * 本函数，保证两处验证口径一致。
+ * 按 fail-closed 处理（拒绝）。HTTP 应答校验与节点间同步的证书声明
+ * 验证共用本函数，保证两处验证口径一致。
  */
 
 import { verifyDeclaration } from './pqc-identity.js';

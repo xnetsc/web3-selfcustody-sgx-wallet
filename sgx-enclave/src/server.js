@@ -51,6 +51,7 @@
 import express from 'express';
 import crypto from 'crypto';
 import { attestationBoundHash } from './modules/pqc/pqc-identity.js';
+import { getAttestationQuote } from './modules/remote-attestation/index.js';
 import { classifyCoordinationError } from './sync/sync-adapter.js';
 
 /**
@@ -339,6 +340,7 @@ export function createApp(handlers, accountFreezeManager, syncManager, pqcIdenti
  *   - attestation 是 enclave 以 PQC 身份钥匙对（度量组 + SHA256(data)）的
  *     签名声明：验证方验签后，再以合约上生效状态的身份登记比对度量与
  *     公钥，才确认应答确出自登记在册的 enclave 代码
+ *   - PQC 身份钥匙不在时走原逻辑：{ attestationQuote, data }
  *
  * 异常响应（非 200）：
  *   { error: "错误消息" }
@@ -506,10 +508,17 @@ function wrap(fn, accountFreezeManager, syncManager, getPath, options = {}) {
 
       // 将 handler 返回值序列化为 JSON 字符串
       const data = JSON.stringify(result);
-      // 应答证明：PQC 声明绑定 SHA256(data)（度量组 + 公钥 + 签名，验证方
-      // 再以合约生效登记比对）。信封只有这一种形态，无例外。
-      const attestation = options.pqcIdentity.createDeclaration(attestationBoundHash(data));
-      const envelope = { attestation, data };
+      // 应答证明走不走 PQC 只看初始化确立的那对 PQC 身份钥匙在不
+      // 在：在——PQC 声明绑定 SHA256(data)（度量组 + 公钥 + 签名，
+      // 验证方再以合约生效登记比对）；不在——走原逻辑（Quote 信
+      // 封），原逻辑保留。
+      let envelope;
+      if (options.pqcIdentity && options.pqcIdentity.hasIdentityKey()) {
+        const attestation = options.pqcIdentity.createDeclaration(attestationBoundHash(data));
+        envelope = { attestation, data };
+      } else {
+        envelope = { attestationQuote: getAttestationQuote(data), data };
+      }
       if (proxiedSyncEntries) envelope.syncEntries = proxiedSyncEntries;
       return res.json(envelope);
     } catch (err) {

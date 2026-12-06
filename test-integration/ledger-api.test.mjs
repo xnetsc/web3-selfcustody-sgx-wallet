@@ -18,7 +18,6 @@ import { LedgerService } from '../sgx-enclave/src/modules/ledger/ledger-service.
 import { LedgerDepositService } from '../sgx-enclave/src/modules/ledger/ledger-deposits.js';
 import { LedgerWithdrawalService } from '../sgx-enclave/src/modules/ledger/ledger-withdrawals.js';
 import { LedgerHandler } from '../sgx-enclave/src/api/ledger.js';
-import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
 import { createApp } from '../sgx-enclave/src/server.js';
 
 const OWNER = 'ledger-owner';
@@ -134,11 +133,7 @@ function setup() {
     },
     ledgerService, ledgerDepositService: deposits, ledgerWithdrawalService: withdrawals, contractClient: contract,
   });
-  const pqcIdentity = new PqcIdentity({
-    db: new Database(':memory:'),
-    measurementProvider: () => ({ mrenclave: 'aa'.repeat(32), mrsigner: 'bb'.repeat(32), isvprodid: 1, isvsvn: 1 }),
-  });
-  const app = createApp({ ledgerHandler }, null, null, pqcIdentity);
+  const app = createApp({ ledgerHandler }, null, null);
 
   const seed = (userId, credentialId, cose) => {
     db.prepare('INSERT INTO passkeys (user_id, credential_id, public_key_cose, sign_count, created_at, _hlc) VALUES (?, ?, ?, 0, ?, ?)')
@@ -163,7 +158,7 @@ async function post(app, path, payloadObj, signature = 'platform-ok') {
       body: JSON.stringify({ payload: JSON.stringify(payloadObj), platformSignature: signature }),
     });
     const raw = await res.json().catch(() => null);
-    // 服务端统一把业务响应包在证明信封里：{ attestation, data: "<json>" }
+    // 服务端统一把业务响应包在证明信封里：{ attestationQuote, data: "<json>" }（本测试未确立 PQC 身份钥匙，走原信封）
     const body = raw && typeof raw.data === 'string' ? JSON.parse(raw.data) : raw;
     return { status: res.status, body };
   } finally {

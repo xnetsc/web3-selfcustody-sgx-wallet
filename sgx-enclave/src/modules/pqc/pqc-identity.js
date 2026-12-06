@@ -207,6 +207,25 @@ export class PqcIdentity {
     console.log('[PqcIdentity] PQC identity key ready (ML-DSA-65)');
   }
 
+  /**
+   * 初始化时确立的那对身份钥匙在不在：只查不建——内存里已有，或本
+   * 地表里有（查到顺带加载），都没有即 false。本方法永不生成钥匙：
+   * 钥匙只在初始化（ensureKey）时确立，后续各处凭本检查决定走不走
+   * PQC，不许在用到时临时造一对出来。
+   */
+  hasIdentityKey() {
+    if (this._secretKey && this._publicKey) return true;
+    if (this._prepare) {
+      const row = this._prepare('SELECT secret_key, public_key FROM pqc_identity WHERE id = 1').get();
+      if (row) {
+        this._secretKey = row.secret_key;
+        this._publicKey = row.public_key;
+        return true;
+      }
+    }
+    return false;
+  }
+
   getPublicKeyHex() {
     this.ensureKey();
     return hex(this._publicKey);

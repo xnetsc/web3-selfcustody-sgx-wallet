@@ -18,6 +18,7 @@ function makeApp() {
     connectionManager: { db: new Database(':memory:') },
     measurementProvider: () => MEASUREMENT,
   });
+  pqcIdentity.ensureKey(); // 初始化时确立身份钥匙（走不走 PQC 以此为准）
   const contractClient = {
     getEnclaveWhitelist: () => [],
     getCodeRepository: () => 'repo',

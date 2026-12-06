@@ -19,6 +19,18 @@ function makeIdentity(db, measurement = MEASUREMENT) {
   });
 }
 
+test('hasIdentityKey only checks, never creates: false on a fresh store until initialization establishes the pair', () => {
+  const db = new Database(':memory:');
+  const a = makeIdentity(db);
+  assert.equal(a.hasIdentityKey(), false);
+  assert.equal(a.hasIdentityKey(), false); // 查两次还是没有：检查本身不建钥匙
+  a.ensureKey(); // 初始化确立钥匙
+  assert.equal(a.hasIdentityKey(), true);
+  const b = makeIdentity(db); // 同一存储的另一实例：查得到已确立的那对
+  assert.equal(b.hasIdentityKey(), true);
+  assert.equal(b.getPublicKeyHex(), a.getPublicKeyHex());
+});
+
 test('first run generates a key and persists it; a second instance over the same store loads the same key', () => {
   const db = new Database(':memory:');
   const a = makeIdentity(db);

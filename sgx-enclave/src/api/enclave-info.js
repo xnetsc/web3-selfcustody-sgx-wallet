@@ -41,7 +41,7 @@ export class EnclaveInfoHandler {
       codeRepository,
       runtimeParams,
     };
-    if (this._pqcIdentity) {
+    if (this._pqcIdentity && this._pqcIdentity.hasIdentityKey()) {
       info.pqcIdentity = this._pqcIdentity.getIdentityInfo();
     }
     return info;
