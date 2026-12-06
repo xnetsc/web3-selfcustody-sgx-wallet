@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { PqcIdentity, verifyIdentityInfo, verifyDeclaration, attestationBoundHash } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
+import { createHash } from 'crypto';
+import { PqcIdentity, verifyIdentityInfo, verifyIdentityQuote, verifyDeclaration, attestationBoundHash } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
 
 const MEASUREMENT = {
   mrenclave: 'aa'.repeat(32),
@@ -54,5 +55,47 @@ test('without SGX measurements the info still signs and verifies (fields null)',
   const id = makeIdentity(new Database(':memory:'), null);
   const info = id.getIdentityInfo();
   assert.equal(info.mrenclave, null);
+  assert.equal(verifyIdentityInfo(info), true);
+});
+
+// 按真实 Quote 布局（48 字节头 + 384 字节报告体）造一份绑定给定签名原文的 Quote
+function fakeQuoteProvider(measurement) {
+  return (payload) => {
+    const quote = Buffer.alloc(48 + 384 + 4);
+    const body = quote.subarray(48, 48 + 384);
+    Buffer.from(measurement.mrenclave, 'hex').copy(body, 64);
+    Buffer.from(measurement.mrsigner, 'hex').copy(body, 128);
+    body.writeUInt16LE(measurement.isvprodid, 256);
+    body.writeUInt16LE(measurement.isvsvn, 258);
+    createHash('sha256').update(payload).digest().copy(body, 320);
+    return quote.toString('hex');
+  };
+}
+
+test('identity info carries an SGX quote bound to the signed payload: binding verifies, tamper breaks it', () => {
+  const id = new PqcIdentity({
+    connectionManager: { db: new Database(':memory:') },
+    measurementProvider: () => MEASUREMENT,
+    quoteProvider: fakeQuoteProvider(MEASUREMENT),
+  });
+  const info = id.getIdentityInfo();
+  assert.ok(info.attestationQuote, 'quote attached');
+  assert.equal(verifyIdentityQuote(info), true);
+
+  // 度量被改：Quote 报告体度量与自称度量对不上
+  assert.equal(verifyIdentityQuote({ ...info, mrenclave: 'cc'.repeat(32) }), false);
+  // 公钥被换：签名原文变了，REPORTDATA 的哈希对不上
+  assert.equal(verifyIdentityQuote({ ...info, pqcPublicKey: makeIdentity(new Database(':memory:')).getPublicKeyHex() }), false);
+});
+
+test('without a quote (non-SGX) the field is null and quote verification fails closed', () => {
+  const id = new PqcIdentity({
+    connectionManager: { db: new Database(':memory:') },
+    measurementProvider: () => MEASUREMENT,
+    quoteProvider: () => '',
+  });
+  const info = id.getIdentityInfo();
+  assert.equal(info.attestationQuote, null);
+  assert.equal(verifyIdentityQuote(info), false);
   assert.equal(verifyIdentityInfo(info), true);
 });

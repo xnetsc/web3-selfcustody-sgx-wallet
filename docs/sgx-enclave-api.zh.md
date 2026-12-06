@@ -999,7 +999,7 @@ payload 区分两种发起方式：
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `enclaveWhitelist` | array | Enclave 白名单列表（mrenclave/mrsigner 等） |
-| `pqcIdentity` | object | 本实例的 PQC 身份信息：`{ mrenclave, mrsigner, isvprodid, isvsvn, pqcPublicKey, signature }`——度量组与身份公钥整组带身份钥匙签名；这是把身份信息提交链上登记转交批准的取材出口 |
+| `pqcIdentity` | object | 本实例的 PQC 身份信息：`{ mrenclave, mrsigner, isvprodid, isvsvn, pqcPublicKey, signature, attestationQuote }`——度量组与身份公钥整组带身份钥匙签名，并附一份真实 SGX Quote（其 REPORTDATA 为身份签名原文的 SHA256，证明这组字段出自真 SGX；非 SGX 环境为 null）；这是把身份信息提交链上登记转交批准的取材出口 |
 | `codeRepository` | string | 代码仓库地址 |
 | `runtimeParams` | object | 运行时参数（session TTL、attestation 配置等） |
 

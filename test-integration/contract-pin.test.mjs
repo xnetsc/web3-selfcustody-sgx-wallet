@@ -61,6 +61,38 @@ function makeMockConnMgr() {
   };
 }
 
+
+/**
+ * 与其它集成测试同款的内存假引擎：单节点、无 leader（getLeaderForShard
+ * 返回 null → 内部写本地执行），write 以事务执行回调，适配器提供
+ * all/run/get。生产启动顺序里 pin 的落库经 setEngine 注入的引擎完成，
+ * 本测试同样在建 pinStore 后立即注入。
+ */
+function makeFakeEngine(db) {
+  let counter = 0;
+  const adapter = {
+    all: (sql, params = []) => db.prepare(sql).all(...params),
+    run: (sql, params = []) => db.prepare(sql).run(...params),
+    get: (sql, params = []) => db.prepare(sql).get(...params),
+  };
+  return {
+    nodeId: 'test-node',
+    hlc: { tick: () => String(++counter).padStart(16, '0') },
+    getLeaderForKey: () => null, getLeaderForShard: () => null,
+    async write(fn) {
+      db.exec('BEGIN');
+      try { const r = await fn(adapter); db.exec('COMMIT'); return r; }
+      catch (e) { db.exec('ROLLBACK'); throw e; }
+    },
+  };
+}
+
+async function makePinStore(connMgr) {
+  const pinStore = new ContractPinStore(connMgr);
+  await pinStore.setEngine(makeFakeEngine(connMgr._db));
+  return pinStore;
+}
+
 /**
  * 构造一个 ContractClient，并把网络读取替换成受控 stub。
  * @param {Object} identity - env 侧身份
@@ -79,7 +111,7 @@ function makeClient(identity, pinStore, readResult) {
 
 test('1. 首次成功读到合约 → 钉住身份 + 快照', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
   assert.equal(pinStore.load(), null, 'initially no pin');
 
   const dataA = makeContractData('A');
@@ -99,7 +131,7 @@ test('1. 首次成功读到合约 → 钉住身份 + 快照', async () => {
 
 test('2. 已钉住后 env 指向不同合约 → 忽略 env，使用钉住身份', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
   // 先用 A 钉住
   await (async () => {
     const c = makeClient(IDENTITY_A, pinStore, makeContractData('A'));
@@ -126,7 +158,7 @@ test('2. 已钉住后 env 指向不同合约 → 忽略 env，使用钉住身份
 
 test('3. 钉住合约不可达 → 使用最后已知快照，不回退 env/默认', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
   await (async () => {
     const c = makeClient(IDENTITY_A, pinStore, makeContractData('A'));
     await c.initialize();
@@ -158,7 +190,7 @@ test('4. 无 pinStore（未启用钉住）时不影响基本行为', async () =>
 
 test('5. getPinnedIdentity 返回钉住的身份', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
   const client = makeClient(IDENTITY_A, pinStore, makeContractData('A'));
   await client.initialize();
   client.close();
@@ -174,7 +206,7 @@ test('5. getPinnedIdentity 返回钉住的身份', async () => {
 
 test('5b. allowNonRaTls=true 被 pin 住', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
   const dataWithNonRaTls = { ...makeContractData('A'), runtimeParams: { ...makeContractData('A').runtimeParams, attestation: { allowNonRaTls: true } } };
   const client = makeClient(IDENTITY_A, pinStore, dataWithNonRaTls);
   await client.initialize();
@@ -189,7 +221,7 @@ test('5b. allowNonRaTls=true 被 pin 住', async () => {
 
 test('6. 合约迁移：migration target 验证成功后切换身份', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
 
   // 先用 A 钉住
   await (async () => {
@@ -231,7 +263,7 @@ test('6. 合约迁移：migration target 验证成功后切换身份', async () 
 
 test('7. 合约迁移：新合约不可用时保持旧身份', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
 
   // 先用 A 钉住
   await (async () => {
@@ -264,7 +296,7 @@ test('7. 合约迁移：新合约不可用时保持旧身份', async () => {
 
 test('8. 合约迁移：新合约 runtimeParams 为空时中止迁移', async () => {
   const connMgr = makeMockConnMgr();
-  const pinStore = new ContractPinStore(connMgr);
+  const pinStore = await makePinStore(connMgr);
 
   await (async () => {
     const c = makeClient(IDENTITY_A, pinStore, makeContractData('A'));

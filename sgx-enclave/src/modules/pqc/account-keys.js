@@ -51,6 +51,19 @@ export function createCoSignature(walletRow, digestHex) {
   return { publicKey: walletRow.pqcPublicKey, signature: toHex(signature) };
 }
 
+/**
+ * 强制版副签：钱包行没有成对 PQC 钥匙（存量行）时返回 null；有钥匙时
+ * 必须产出副签——摘要缺失、钥匙材料损坏等任何产不出的情况一律抛错，
+ * 由调用方让本次签名失败，绝不退回只有 ECC 签名的结果。
+ */
+export function requireCoSignature(walletRow, digestHex) {
+  if (!walletRow?.pqcPrivateKey || !walletRow?.pqcPublicKey) return null;
+  if (!digestHex) throw new Error('PQC co-signature required but operation digest is missing');
+  const co = createCoSignature(walletRow, digestHex);
+  if (!co) throw new Error('PQC co-signature required but could not be produced');
+  return co;
+}
+
 /** 验一份 PQC 副签（摘要与签名须与 createCoSignature 的输入一致） */
 export function verifyCoSignature(publicKeyHex, digestHex, signatureHex) {
   if (!publicKeyHex || !digestHex || !signatureHex) return false;

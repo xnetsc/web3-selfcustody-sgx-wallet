@@ -990,7 +990,7 @@ Query Enclave public information. **No authentication required**; does not need 
 | `enclaveWhitelist` | array | Enclave whitelist list (mrenclave/mrsigner, etc.) |
 | `codeRepository` | string | Code repository URL |
 | `runtimeParams` | object | Runtime parameters (session TTL, attestation config, etc.) |
-| `pqcIdentity` | object | This instance's PQC identity info: `{ mrenclave, mrsigner, isvprodid, isvsvn, pqcPublicKey, signature }` — the measurement set and identity public key, signed as a whole by the identity key. This is the material submitted to the on-chain identity registry for approval |
+| `pqcIdentity` | object | This instance's PQC identity info: `{ mrenclave, mrsigner, isvprodid, isvsvn, pqcPublicKey, signature, attestationQuote }` — the measurement set and identity public key, signed as a whole by the identity key, plus a genuine SGX Quote whose REPORTDATA is the SHA-256 of the signed identity payload (proof the fields originate from a real SGX enclave; `null` off SGX). This is the material submitted to the on-chain identity registry for approval |
 
 ---
 

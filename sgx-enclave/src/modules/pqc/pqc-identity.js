@@ -12,6 +12,11 @@
  * - 身份信息（度量组 + 公钥）整组以本钥匙签名，任何人可随时查询：签名
  *   保证字段在转交途中不可改动；这份信息经合约转交接口上链、由合约
  *   owner 批准生效后，即成为各验证方验声明的锚。
+ * - 身份信息同时附带一份真实的 SGX Quote：其 REPORTDATA 是身份签名
+ *   原文的 SHA256，把同一组字段绑回 CPU 报告的度量。PQC 签名只证明
+ *   出示者持有私钥，来源方是否真在 SGX 里要靠这份 Quote 确认——owner
+ *   批准登记前两份证明都验（Quote 真伪走标准 SGX 验证，绑定关系见
+ *   verifyIdentityQuote）。
  * - 声明（declaration）：对（度量组 + 公钥 + 一个绑定哈希）签名。绑定
  *   哈希的用途由场景决定：HTTP 应答绑应答数据的 SHA256（原 REPORTDATA
  *   的角色），RA-TLS 绑本端证书公钥哈希。声明是静态的，新鲜度不靠它
@@ -24,6 +29,7 @@
 import { createHash } from 'crypto';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { readSelfMeasurement } from '../remote-attestation/self-measurement.js';
+import { getAttestationQuote } from '../remote-attestation/index.js';
 
 const IDENTITY_DOMAIN = 'SGXW-PQC-IDENTITY-v1';
 const DECLARATION_DOMAIN = 'SGXW-PQC-DECL-v1';
@@ -95,6 +101,37 @@ export function verifyIdentityInfo(info) {
   return verifyPayload(info.pqcPublicKey, buildIdentityPayload(info), info.signature);
 }
 
+// SGX Quote 结构：48 字节头 + 384 字节 ISV 报告体；报告体内偏移与
+// /dev/attestation/report 一致（MRENCLAVE@64、MRSIGNER@128、
+// ISVPRODID@256、ISVSVN@258、REPORTDATA@320）。
+const QUOTE_HEADER_LENGTH = 48;
+const REPORT_BODY_LENGTH = 384;
+
+/**
+ * 校验身份信息附带的 SGX Quote 的绑定关系：报告体度量须与信息自称的
+ * 度量逐字一致，REPORTDATA 前 32 字节须等于身份签名原文的 SHA256。
+ * 只查绑定与一致性；Quote 本身的真伪（签名链）由验证方以标准 SGX
+ * Quote 验证对同一份字节完成。无 Quote 或任一不一致返回 false。
+ */
+export function verifyIdentityQuote(info) {
+  if (!info || typeof info !== 'object' || !info.attestationQuote) return false;
+  let quote;
+  try {
+    quote = Buffer.from(info.attestationQuote, 'hex');
+  } catch {
+    return false;
+  }
+  if (quote.length < QUOTE_HEADER_LENGTH + REPORT_BODY_LENGTH) return false;
+  const body = quote.subarray(QUOTE_HEADER_LENGTH, QUOTE_HEADER_LENGTH + REPORT_BODY_LENGTH);
+  const expectedHash = createHash('sha256').update(buildIdentityPayload(info)).digest();
+  if (!body.subarray(320, 352).equals(expectedHash)) return false;
+  if (body.subarray(64, 96).toString('hex') !== (info.mrenclave ?? '')) return false;
+  if (body.subarray(128, 160).toString('hex') !== (info.mrsigner ?? '')) return false;
+  if (body.readUInt16LE(256) !== Number(info.isvprodid ?? -1)) return false;
+  if (body.readUInt16LE(258) !== Number(info.isvsvn ?? -1)) return false;
+  return true;
+}
+
 /**
  * 校验一份声明的签名（不含度量与登记状态比对，那是验证方结合合约
  * 登记条目做的）。expectedBoundHash 给出时一并核对绑定哈希。
@@ -115,6 +152,7 @@ export class PqcIdentity {
    * @param {Object} deps
    * @param {import('../../database/connection-manager.js').default} deps.connectionManager - 仅用其本地库（非同步表）
    * @param {Function} [deps.measurementProvider] - () => 度量对象 | null，默认读 /dev/attestation/report
+   * @param {Function} [deps.quoteProvider] - (payloadBuffer) => Quote hex | ''，默认取真实 SGX Quote
    */
   constructor(deps) {
     // 本地库句柄：优先 deps.db，其次连接管理器的原始库。原始执行函数在
@@ -128,8 +166,10 @@ export class PqcIdentity {
     this._prepare = rawDb ? rawDb.prepare.bind(rawDb) : null;
     this._exec = rawDb ? rawDb.exec.bind(rawDb) : null;
     this._measurementProvider = deps.measurementProvider || readSelfMeasurement;
+    this._quoteProvider = deps.quoteProvider || getAttestationQuote;
     this._secretKey = null;
     this._publicKey = null;
+    this._identityQuote = null;
     if (this._exec) {
       this._exec(`CREATE TABLE IF NOT EXISTS pqc_identity (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -181,7 +221,10 @@ export class PqcIdentity {
   }
 
   /**
-   * 本实例的身份信息（整组签名）：公钥 + 当前度量 + 签名。
+   * 本实例的身份信息（整组签名）：公钥 + 当前度量 + 签名，并附带一份
+   * 真实 SGX Quote（REPORTDATA = 签名原文的 SHA256），供接收方确认
+   * 这组字段确实出自 SGX。身份字段在本实例生命周期内不变，Quote 只
+   * 生成一次并缓存；非 SGX 环境取不到 Quote 时该字段为 null。
    * 这是交给合约转交接口上链的那份材料，也是管理员查询的出口。
    */
   getIdentityInfo() {
@@ -191,7 +234,24 @@ export class PqcIdentity {
       pqcPublicKey: hex(this._publicKey),
     };
     info.signature = signPayload(this._secretKey, buildIdentityPayload(info));
+    info.attestationQuote = this._quoteFor(info);
     return info;
+  }
+
+  _quoteFor(info) {
+    const payload = buildIdentityPayload(info);
+    const payloadHash = createHash('sha256').update(payload).digest('hex');
+    if (this._identityQuote && this._identityQuote.payloadHash === payloadHash) {
+      return this._identityQuote.quote;
+    }
+    let quote = null;
+    try {
+      quote = this._quoteProvider(payload) || null;
+    } catch {
+      quote = null;
+    }
+    this._identityQuote = { payloadHash, quote };
+    return quote;
   }
 
   /**

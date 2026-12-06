@@ -17,7 +17,7 @@
 
 import { createConnProxy } from '../sync/sync-adapter.js';
 import { deriveAssetId } from '../modules/ledger/ledger-guard.js';
-import { createCoSignature } from '../modules/pqc/account-keys.js';
+import { createCoSignature, requireCoSignature } from '../modules/pqc/account-keys.js';
 
 /** 请求里的 tokenAddress 字段译为账本资产标识：合约地址直用，"<chainId>_native" 为原生币，其余返回 null 由交易形态推导 */
 function assetIdFromTokenField(tokenAddress, chainId) {
@@ -83,13 +83,27 @@ export class TxSigningHandler {
    * @returns {Promise<{ success: boolean, signedTransaction?: string, txHash?: string, step?: number, reason?: string }>}
    */
   /**
-   * PQC 副签：钱包行有成对 PQC 钥匙时，对与 ECC 签名同一份操作摘要再签
-   * 一份，挂到签名结果上。无成对钥匙（存量行）不挂——副签只增证据、
-   * 不改变既有签名与放行判定。
+   * PQC 副签（账户本人的签名路径，强制）：钱包行有成对 PQC 钥匙时必须
+   * 对与 ECC 签名同一份操作摘要再签一份挂到结果上；有钥匙却产不出副签
+   * 时抛错让本次签名失败，绝不发出只有 ECC 签名的结果。无成对钥匙的
+   * 存量行不挂。ECC 签名本身与放行判定不变。
    */
   _attachCoSignature(walletRow, digestHex, signResult) {
-    const co = createCoSignature(walletRow, digestHex);
+    const co = requireCoSignature(walletRow, digestHex);
     if (co) signResult.pqcCoSignature = co;
+  }
+
+  /**
+   * PQC 副签（应急路径）：应急是兜底，除自身信任锚外不被任何其它机制
+   * 阻断——副签能挂则挂，产不出只记日志，绝不因此让应急签名失败。
+   */
+  _attachCoSignatureEmergency(walletRow, digestHex, signResult) {
+    try {
+      const co = createCoSignature(walletRow, digestHex);
+      if (co) signResult.pqcCoSignature = co;
+    } catch (err) {
+      console.error(`[TxSigning] emergency co-signature unavailable (signing proceeds): ${err.message}`);
+    }
   }
 
   async handleSigningRequest(request) {
@@ -664,7 +678,7 @@ export class TxSigningHandler {
       console.log(`[TxSigning] _handleEmergencyMode: REJECTED - ${signResult.error}`);
       return { success: false, step: 0, reason: signResult.error };
     }
-    this._attachCoSignature(walletInfo, signResult.unsignedHash || signResult.messageHash, signResult);
+    this._attachCoSignatureEmergency(walletInfo, signResult.unsignedHash || signResult.messageHash, signResult);
 
     // ===== 第四步：同一事务内落账（nonce、状态、累计、应急计数、执行日志） =====
     let executionLog = null;

@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { ALL_TABLE_SQLS } from '../sgx-enclave/src/database/schema.js';
 import { WalletManager } from '../sgx-enclave/src/modules/wallet-management/wallet-manager.js';
 import { TransactionSigner } from '../sgx-enclave/src/modules/signing/transaction-signer.js';
-import { createCoSignature, verifyCoSignature } from '../sgx-enclave/src/modules/pqc/account-keys.js';
+import { createCoSignature, verifyCoSignature, requireCoSignature, generateAccountPqcKeyPair } from '../sgx-enclave/src/modules/pqc/account-keys.js';
 
 function makeDb() {
   const db = new Database(':memory:');
@@ -83,4 +83,20 @@ test('imported private-key wallet also gets a pair; co-signature over the tx dig
   assert.ok(co);
   assert.equal(co.publicKey, w.pqcPublicKey);
   assert.equal(verifyCoSignature(co.publicKey, result.unsignedHash, co.signature), true);
+});
+
+test('requireCoSignature: no pair returns null; a present pair must produce or throw', () => {
+  const digest = 'ab'.repeat(32);
+  assert.equal(requireCoSignature({ pqcPublicKey: null, pqcPrivateKey: null }, digest), null);
+  assert.equal(requireCoSignature({}, digest), null);
+
+  const pair = generateAccountPqcKeyPair();
+  const row = { pqcPublicKey: pair.publicKey, pqcPrivateKey: pair.secretKey };
+  const co = requireCoSignature(row, digest);
+  assert.ok(co);
+  assert.equal(verifyCoSignature(co.publicKey, digest, co.signature), true);
+
+  // 有钥匙却产不出副签（摘要缺失 / 私钥材料损坏）一律抛错，不许退回无副签
+  assert.throws(() => requireCoSignature(row, null));
+  assert.throws(() => requireCoSignature({ pqcPublicKey: pair.publicKey, pqcPrivateKey: 'abcd' }, digest));
 });

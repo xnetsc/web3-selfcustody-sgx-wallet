@@ -142,14 +142,24 @@ export class SyncManager {
         // 合约生效登记比对度量与公钥，通过才完成注册。证书本身只作传输
         // 层加密与声明绑定对象，不再验其中的 Quote。
         this.pqcIdentity = options.pqcIdentity || null;
-        this._pqcGateEnabled = !!(this._ratlsMandatory && this.pqcIdentity && this._contractClient);
+        // 有 PQC 身份且处于强制模式时，声明门是必选而非可选：门武装不
+        // 起来（缺合约客户端查不了登记、证书公钥哈希算不出）时不回落
+        // 到 Quote 验证，门直接拒绝一切注册（fail-closed，见
+        // _makeAttestationGate 对 _pqcGateBroken 的处理）。
+        this._pqcGateRequired = !!(this._ratlsMandatory && this.pqcIdentity);
+        this._pqcGateEnabled = this._pqcGateRequired;
+        this._pqcGateBroken = false;
         this._ownCertPubKeyHash = null;
-        if (this._pqcGateEnabled) {
+        if (this._pqcGateRequired && !this._contractClient) {
+            this._pqcGateBroken = true;
+            console.error('[SyncManager] PQC attestation required but contract client unavailable: peer registration will be rejected');
+        }
+        if (this._pqcGateEnabled && !this._pqcGateBroken) {
             try {
                 this._ownCertPubKeyHash = certPublicKeyHash(this._cert);
             } catch (err) {
                 console.error('[SyncManager] Failed to hash own certificate public key:', err.message);
-                this._pqcGateEnabled = false;
+                this._pqcGateBroken = true;
             }
         }
 
@@ -676,6 +686,11 @@ export class SyncManager {
         let resolve, reject;
         const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
         const gate = { promise, resolve, reject, claimed: false };
+        if (this._pqcGateBroken) {
+            // 门必选但武装不起来：不回落 Quote 验证，直接拒绝注册
+            reject(new Error('PQC attestation unavailable on this node'));
+            return gate;
+        }
         setTimeout(() => reject(new Error('PQC attestation timed out')), ATTESTATION_GATE_TIMEOUT_MS);
         return gate;
     }

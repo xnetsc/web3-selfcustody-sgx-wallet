@@ -130,3 +130,21 @@ test('PQC gate: no registration when the registry has no active entry', async ()
     a.stop(); b.stop();
   }
 });
+
+test('PQC gate: identity present but no contract client — gate is broken and rejects instead of falling back to Quote verification', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const a = await makeNode({ which: 'A', port: 3395, peerUrls: [], registry: null, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3396, peerUrls: ['wss://127.0.0.1:3395'], registry: null, identity: idB });
+  try {
+    assert.equal(a._pqcGateBroken, true);
+    assert.equal(b._pqcGateBroken, true);
+    await a.start();
+    await b.start();
+    await sleep(3000);
+    assert.equal(a._peerWsMap.size, 0);
+    assert.equal(b._peerWsMap.size, 0);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
