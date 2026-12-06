@@ -5,17 +5,20 @@
  * 会话删除由 completeImport 事务内执行（保证原子性），
  * 过期清理由 schema.js 的 cleanExpiredSessions 定时执行。
  *
- * 支持四种密钥交换方式，由客户端在建会话时选定（传哪种用哪种）：
- * - 混合（默认）：ECDH + ML-KEM-768 并行协商，两份秘密合并派生会话密钥
- *   （见 ecdh.js 的混合密钥交换）；SGX 生成两组钥匙，返回两把公钥
- * - PQC：只用 ML-KEM-768 协商；SGX 生成 KEM 密钥对，返回 KEM 公钥，
- *   客户端向其封装一份秘密，会话密钥只由 KEM 共享秘密派生
- * - ECDH：SGX 生成 ECDH 密钥对，返回公钥；客户端用共享密钥加密数据
- * - RSA：客户端提供 RSA 公钥，SGX 生成 AES-256 密钥并用 RSA 加密返回；客户端用 AES 密钥加密数据
+ * 密钥交换只有三种方式，由客户端传入的公钥字段名区分（必须传一种）：
+ * - RSA：客户端传 rsaPublicKey，SGX 生成 AES-256 密钥并用 RSA 加密返回；
+ *   客户端用 AES 密钥加密数据
+ * - ECC：客户端传 ecdhPublicKey（自己的 ECDH 公钥），SGX 生成临时 ECDH
+ *   密钥对并当场派生共享密钥存入会话，返回 SGX 公钥；客户端以同一共享
+ *   密钥加密数据
+ * - PQC：客户端传 kemPublicKey（自己的 ML-KEM 公钥），SGX 向其封装一份
+ *   秘密并派生会话密钥存入会话，返回 KEM 密文；客户端解封装得到同一
+ *   会话密钥加密数据
+ * 三种方式的会话行都直接存最终会话密钥（hex），完成导入时统一取用。
  */
 
 import { v4 as uuidv4 } from 'uuid';
-import { generateECDHKeyPair, generateHybridKeyPair, generateKemKeyPair } from './ecdh.js';
+import { generateECDHKeyPair, deriveSharedSecret, encapsulateKem, derivePqcSharedSecret } from './ecdh.js';
 import { generateAESKey, encryptAESKeyWithRSA, validateAndDetectRSAPublicKey } from './rsa.js';
 import { getMonotonicSqliteNow, getMonotonicSqliteAfter } from '../../utils/monotonic-clock.js';
 
@@ -33,19 +36,26 @@ export class SessionManager {
   }
 
   /**
-   * 创建导入会话（ECDH 模式）
-   * SGX 生成 ECDH 密钥对，私钥存入数据库，返回公钥给客户端
+   * 创建导入会话（ECC 模式）
+   * 客户端传入自己的 ECDH 公钥；SGX 生成临时 ECDH 密钥对，当场派生
+   * 共享密钥并存入会话行，返回 SGX 公钥：客户端以自己的私钥与 SGX
+   * 公钥派生出同一共享密钥加密数据。
    *
    * @param {string} userId - 用户 ID
    * @param {string} importType - 'private_key' | 'mnemonic'
    * @param {number} expireSeconds - 过期时间（秒）
+   * @param {string} clientEcdhPublicKey - 客户端 ECDH 公钥（hex）
    * @returns {Promise<{ sessionId: string, enclavePublicKey: string, keyType: string }>}
    */
-  async createECDHSession(userId, importType, expireSeconds) {
+  async createECDHSession(userId, importType, expireSeconds, clientEcdhPublicKey) {
     this._validateCommonParams(userId, importType, expireSeconds);
+    if (!clientEcdhPublicKey) {
+      throw new Error('ecdhPublicKey is required for ECC mode');
+    }
 
     const sessionId = uuidv4();
     const keyPair = generateECDHKeyPair();
+    const sharedKey = deriveSharedSecret(keyPair.privateKey, clientEcdhPublicKey);
 
     console.log(`[SessionManager] createECDHSession: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, sessionId=${sessionId}`);
 
@@ -53,8 +63,8 @@ export class SessionManager {
       const ts = this._engine.hlc.tick();
       db.run(
         `INSERT INTO import_sessions (session_id, user_id, key_type, secret_key, import_type, created_at, expires_at, _hlc)
-         VALUES (?, ?, 'ecdh', ?, ?, ?, ?, ?)`,
-        [sessionId, userId, keyPair.privateKey, importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
+         VALUES (?, ?, 'ecc', ?, ?, ?, ?, ?)`,
+        [sessionId, userId, sharedKey.toString('hex'), importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
       );
     }, userId);
 
@@ -63,68 +73,31 @@ export class SessionManager {
     return {
       sessionId,
       enclavePublicKey: keyPair.publicKey,
-      keyType: 'ecdh',
+      keyType: 'ecc',
     };
   }
 
   /**
-   * 创建导入会话（混合模式，默认）
-   * SGX 生成 ECDH + ML-KEM 两组临时钥匙，私钥材料以 JSON 存入会话行，
-   * 两把公钥返回给客户端：客户端对 KEM 公钥封装一份秘密、再连同自己的
-   * ECDH 公钥与密文一并提交，两份秘密合并派生的密钥才解得开数据。
+   * 创建导入会话（PQC 模式）
+   * 客户端传入自己的 ML-KEM-768 公钥；SGX 向其封装一份秘密，派生的
+   * 会话密钥存入会话行，KEM 密文返回给客户端：客户端以自己的 KEM
+   * 私钥解封装得到同一份秘密、派生出同一会话密钥加密数据。
    *
    * @param {string} userId - 用户 ID
    * @param {string} importType - 'private_key' | 'mnemonic' | 'batch'
    * @param {number} expireSeconds - 过期时间（秒）
-   * @returns {Promise<{ sessionId: string, enclavePublicKey: string, enclaveKemPublicKey: string, keyType: string }>}
+   * @param {string} clientKemPublicKey - 客户端 ML-KEM 公钥（hex）
+   * @returns {Promise<{ sessionId: string, kemCiphertext: string, keyType: string }>}
    */
-  async createHybridSession(userId, importType, expireSeconds) {
+  async createPqcSession(userId, importType, expireSeconds, clientKemPublicKey) {
     this._validateCommonParams(userId, importType, expireSeconds);
+    if (!clientKemPublicKey) {
+      throw new Error('kemPublicKey is required for PQC mode');
+    }
 
     const sessionId = uuidv4();
-    const keyPair = generateHybridKeyPair();
-    const secretMaterial = JSON.stringify({
-      ecdhPrivateKey: keyPair.ecdhPrivateKey,
-      kemSecretKey: keyPair.kemSecretKey,
-    });
-
-    console.log(`[SessionManager] createHybridSession: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, sessionId=${sessionId}`);
-
-    await this._engine.write(async (db) => {
-      const ts = this._engine.hlc.tick();
-      db.run(
-        `INSERT INTO import_sessions (session_id, user_id, key_type, secret_key, import_type, created_at, expires_at, _hlc)
-         VALUES (?, ?, 'hybrid', ?, ?, ?, ?, ?)`,
-        [sessionId, userId, secretMaterial, importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
-      );
-    }, userId);
-
-    console.log(`[SessionManager] createHybridSession: session persisted`);
-
-    return {
-      sessionId,
-      enclavePublicKey: keyPair.ecdhPublicKey,
-      enclaveKemPublicKey: keyPair.kemPublicKey,
-      keyType: 'hybrid',
-    };
-  }
-
-  /**
-   * 创建导入会话（纯 PQC 模式）
-   * SGX 只生成 ML-KEM-768 密钥对，私钥存入数据库，返回 KEM 公钥给客户端：
-   * 客户端向 KEM 公钥封装一份秘密、连同密文提交，会话密钥只由该份
-   * KEM 共享秘密派生（见 ecdh.js 的纯 PQC 密钥交换），不掺 ECDH。
-   *
-   * @param {string} userId - 用户 ID
-   * @param {string} importType - 'private_key' | 'mnemonic' | 'batch'
-   * @param {number} expireSeconds - 过期时间（秒）
-   * @returns {Promise<{ sessionId: string, enclaveKemPublicKey: string, keyType: string }>}
-   */
-  async createPqcSession(userId, importType, expireSeconds) {
-    this._validateCommonParams(userId, importType, expireSeconds);
-
-    const sessionId = uuidv4();
-    const keyPair = generateKemKeyPair();
+    const { kemCiphertext, kemSharedSecret } = encapsulateKem(clientKemPublicKey);
+    const sharedKey = derivePqcSharedSecret(kemSharedSecret);
 
     console.log(`[SessionManager] createPqcSession: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, sessionId=${sessionId}`);
 
@@ -133,7 +106,7 @@ export class SessionManager {
       db.run(
         `INSERT INTO import_sessions (session_id, user_id, key_type, secret_key, import_type, created_at, expires_at, _hlc)
          VALUES (?, ?, 'pqc', ?, ?, ?, ?, ?)`,
-        [sessionId, userId, keyPair.kemSecretKey, importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
+        [sessionId, userId, sharedKey.toString('hex'), importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
       );
     }, userId);
 
@@ -141,7 +114,7 @@ export class SessionManager {
 
     return {
       sessionId,
-      enclaveKemPublicKey: keyPair.kemPublicKey,
+      kemCiphertext,
       keyType: 'pqc',
     };
   }

@@ -90,7 +90,7 @@ export class ChallengeHandler {
    *   wallet_delete:        { purpose, userId, walletId }
    *   passkey_delete:       { purpose, userId, credentialIdsToDelete }
    *   wallet_entry_delete:  { purpose, userId, walletId, address }
-   *   key_export（ECDH）:   { purpose, userId, exportInfo, peerPublicKey }
+   *   key_export（ECC）:   { purpose, userId, exportInfo, ecdhPublicKey }
    *   key_export（RSA）:    { purpose, userId, exportInfo, rsaPublicKey }
    *   （exportInfo 为数组：[{ walletId, addresses }]，addresses 为空时导出该 walletId 下所有私钥）
    *   key_export_confirm:   { purpose, userId, sessionId }

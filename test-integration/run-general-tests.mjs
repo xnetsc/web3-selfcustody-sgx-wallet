@@ -648,7 +648,6 @@ const state = {
   exportSessionId: null,
   credentialId2: CREDENTIAL_ID2_BUF.toString('base64url'),
   credentialId2Buf: CREDENTIAL_ID2_BUF,
-  importEnclavePublicKey: null,
   // RSA flow state
   rsaPrivateKey: null,
   rsaImportSessionId: null,
@@ -1293,7 +1292,9 @@ async function testKeyImportInit() {
   const intentHash = computeIntentHash(rawChallenge, intentJson);
   const webauthnSignature = makeWebAuthnSignature(intentHash);
 
-  // 3. 调用 key/import/init
+  // 3. 调用 key/import/init（PQC 模式：传 kemPublicKey，SGX 向其封装秘密）
+  const importClientKem = ml_kem768.keygen();
+  state.importClientKemSecretKey = importClientKem.secretKey;
   const body = await buildRequest({
     userId: state.userId,
     importType,
@@ -1301,39 +1302,33 @@ async function testKeyImportInit() {
     webauthnSignature,
     rawChallenge,
     userIntentJson: intentJson,
+    kemPublicKey: Buffer.from(importClientKem.publicKey).toString('hex'),
   });
   const res = await httpPost('/api/key/import/init', body);
-  assert(res.status === 200, 'key/import/init ECDH returns 200');
+  assert(res.status === 200, 'key/import/init PQC returns 200');
   const parsed = parseAttestationResponse(res);
-  assert(parsed && parsed.data && parsed.data.sessionId, 'key/import/init ECDH has sessionId');
-  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/import/init hybrid has enclavePublicKey');
-  assert(parsed && parsed.data && parsed.data.enclaveKemPublicKey, 'key/import/init hybrid has enclaveKemPublicKey');
-  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/import/init hybrid keyType=hybrid');
-  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'key/import/init ECDH has PQC attestation');
+  assert(parsed && parsed.data && parsed.data.sessionId, 'key/import/init PQC has sessionId');
+  assert(parsed && parsed.data && parsed.data.kemCiphertext, 'key/import/init PQC has kemCiphertext');
+  assert(parsed && parsed.data && parsed.data.keyType === 'pqc', 'key/import/init PQC keyType=pqc');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'key/import/init PQC has PQC attestation');
 
   if (parsed && parsed.data) {
     state.importSessionId = parsed.data.sessionId;
-    state.importEnclavePublicKey = parsed.data.enclavePublicKey;
-    state.importEnclaveKemPublicKey = parsed.data.enclaveKemPublicKey;
+    state.importKemCiphertext = parsed.data.kemCiphertext;
   }
 }
 
 async function testKeyImportComplete() {
-  console.log('\n=== 12. POST /api/key/import/complete (ECDH) ===');
-  if (!state.importSessionId || !state.importEnclavePublicKey) {
-    skip('key/import/complete ECDH', 'no sessionId'); return;
+  console.log('\n=== 12. POST /api/key/import/complete (PQC) ===');
+  if (!state.importSessionId || !state.importKemCiphertext) {
+    skip('key/import/complete PQC', 'no sessionId'); return;
   }
 
-  // 混合加密：ECDH 原始秘密 ‖ ML-KEM 封装秘密 → HKDF-SHA256（与 enclave 同口径）
-  const ecdhClient = crypto.createECDH('prime256v1');
-  ecdhClient.generateKeys();
-  const peerPublicKey = ecdhClient.getPublicKey('hex');
-  const rawEcdhSecret = ecdhClient.computeSecret(Buffer.from(state.importEnclavePublicKey, 'hex'));
-  const enc = ml_kem768.encapsulate(Buffer.from(state.importEnclaveKemPublicKey, 'hex'));
-  const kemCiphertext = Buffer.from(enc.cipherText).toString('hex');
+  // PQC 加密：解封装 init 时 SGX 给出的 KEM 密文，HKDF-SHA256 派生（与 enclave 同口径）
+  const kemSecret = ml_kem768.decapsulate(Buffer.from(state.importKemCiphertext, 'hex'), state.importClientKemSecretKey);
   const aesKey = Buffer.from(crypto.hkdfSync('sha256',
-    Buffer.concat([rawEcdhSecret, Buffer.from(enc.sharedSecret)]),
-    Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
+    Buffer.from(kemSecret),
+    Buffer.from('SGXW-PQC-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
   const testPrivateKey = '0x' + crypto.randomBytes(32).toString('hex');
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
@@ -1355,7 +1350,7 @@ async function testKeyImportComplete() {
   }));
   const challengeParsed = parseAttestationResponse(challengeRes);
   if (!challengeParsed || !challengeParsed.data || !challengeParsed.data.challenge) {
-    assert(false, 'key/import/complete ECDH: failed to get challenge');
+    assert(false, 'key/import/complete PQC: failed to get challenge');
     return;
   }
   const rawChallenge = challengeParsed.data.challenge;
@@ -1375,8 +1370,6 @@ async function testKeyImportComplete() {
   const body = await buildRequest({
     userId: state.userId,
     sessionId: state.importSessionId,
-    peerPublicKey,
-    kemCiphertext,
     encryptedData,
     walletId,
     chains,
@@ -1386,11 +1379,11 @@ async function testKeyImportComplete() {
     userIntentJson: intentJson,
   });
   const res = await httpPost('/api/key/import/complete', body);
-  assert(res.status === 200, 'key/import/complete ECDH returns 200');
+  assert(res.status === 200, 'key/import/complete PQC returns 200');
   const parsed = parseAttestationResponse(res);
-  assert(parsed && parsed.data && parsed.data.success === true, 'key/import/complete ECDH success=true');
-  assert(parsed && parsed.data && parsed.data.walletId, 'key/import/complete ECDH has walletId');
-  console.log(`  [info] key/import/complete ECDH walletId=${parsed?.data?.walletId}`);
+  assert(parsed && parsed.data && parsed.data.success === true, 'key/import/complete PQC success=true');
+  assert(parsed && parsed.data && parsed.data.walletId, 'key/import/complete PQC has walletId');
+  console.log(`  [info] key/import/complete PQC walletId=${parsed?.data?.walletId}`);
 }
 
 async function testKeyImportInitRSA() {
@@ -1493,7 +1486,7 @@ async function testKeyImportCompleteRSA() {
   const intentHash = computeIntentHash(rawChallenge, intentJson);
   const webauthnSignature = makeWebAuthnSignature(intentHash);
 
-  // 3. 调用 key/import/complete（RSA 模式无需 peerPublicKey）
+  // 3. 调用 key/import/complete（RSA 模式 complete 无需任何密钥交换材料）
   const body = await buildRequest({
     userId: state.userId,
     sessionId: state.rsaImportSessionId,
@@ -1541,7 +1534,9 @@ async function testKeyImportInitUserSide() {
   const intentHash = computeIntentHash(rawChallenge, importInitIntentJson);
   const webauthnSignature = makeWebAuthnSignature(intentHash);
 
-  // 3. 调用 key/import/init，携带 WebAuthn 签名
+  // 3. 调用 key/import/init，携带 WebAuthn 签名（PQC 模式：传 kemPublicKey）
+  const userSideClientKem = ml_kem768.keygen();
+  state.userSideClientKemSecretKey = userSideClientKem.secretKey;
   const body = await buildRequest({
     userId: state.userId,
     importType,
@@ -1549,18 +1544,18 @@ async function testKeyImportInitUserSide() {
     webauthnSignature,
     rawChallenge,
     userIntentJson: importInitIntentJson,
+    kemPublicKey: Buffer.from(userSideClientKem.publicKey).toString('hex'),
   });
   const res = await httpPost('/api/key/import/init', body);
   assert(res.status === 200, 'key/import/init user-side returns 200');
   const parsed = parseAttestationResponse(res);
   assert(parsed && parsed.data && parsed.data.sessionId, 'key/import/init user-side has sessionId');
-  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/import/init user-side has enclavePublicKey');
-  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/import/init user-side keyType=hybrid');
+  assert(parsed && parsed.data && parsed.data.kemCiphertext, 'key/import/init user-side has kemCiphertext');
+  assert(parsed && parsed.data && parsed.data.keyType === 'pqc', 'key/import/init user-side keyType=pqc');
 
   if (parsed && parsed.data) {
     state.userSideImportSessionId = parsed.data.sessionId;
-    state.userSideEnclavePublicKey = parsed.data.enclavePublicKey;
-    state.userSideEnclaveKemPublicKey = parsed.data.enclaveKemPublicKey;
+    state.userSideKemCiphertext = parsed.data.kemCiphertext;
     console.log(`  [info] user-side import sessionId=${state.userSideImportSessionId}`);
   }
 
@@ -1597,22 +1592,17 @@ async function testKeyImportInitUserSide() {
 }
 
 async function testKeyImportCompleteUserSide() {
-  console.log('\n=== 12c. POST /api/key/import/complete (User-side WebAuthn, ECDH) ===');
-  if (!state.userSideImportSessionId || !state.userSideEnclavePublicKey) {
+  console.log('\n=== 12c. POST /api/key/import/complete (User-side WebAuthn, PQC) ===');
+  if (!state.userSideImportSessionId || !state.userSideKemCiphertext) {
     skip('key/import/complete user-side', 'no user-side import session');
     return;
   }
 
-  // 客户端用混合共享密钥（ECDH ‖ ML-KEM → HKDF）加密私钥
-  const ecdhClient = crypto.createECDH('prime256v1');
-  ecdhClient.generateKeys();
-  const peerPublicKey = ecdhClient.getPublicKey('hex');
-  const rawEcdhSecret = ecdhClient.computeSecret(Buffer.from(state.userSideEnclavePublicKey, 'hex'));
-  const enc = ml_kem768.encapsulate(Buffer.from(state.userSideEnclaveKemPublicKey, 'hex'));
-  const kemCiphertext = Buffer.from(enc.cipherText).toString('hex');
+  // 客户端解封装 init 的 KEM 密文派生会话密钥加密私钥
+  const kemSecret = ml_kem768.decapsulate(Buffer.from(state.userSideKemCiphertext, 'hex'), state.userSideClientKemSecretKey);
   const aesKey = Buffer.from(crypto.hkdfSync('sha256',
-    Buffer.concat([rawEcdhSecret, Buffer.from(enc.sharedSecret)]),
-    Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
+    Buffer.from(kemSecret),
+    Buffer.from('SGXW-PQC-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
 
   const testPrivateKey = '0x' + crypto.randomBytes(32).toString('hex');
   const iv = crypto.randomBytes(12);
@@ -1656,8 +1646,6 @@ async function testKeyImportCompleteUserSide() {
   const body = await buildRequest({
     userId: state.userId,
     sessionId: state.userSideImportSessionId,
-    peerPublicKey,
-    kemCiphertext,
     encryptedData,
     walletId,
     chains,
@@ -1690,6 +1678,7 @@ async function testKeyImportCompleteUserSide() {
     });
     const initHash2 = computeIntentHash(rawChallenge2, initIntentJson2);
     const initSig2 = makeWebAuthnSignature(initHash2);
+    const initKem2 = ml_kem768.keygen();
     const initBody2 = await buildRequest({
       userId: state.userId,
       importType: 'private_key',
@@ -1697,12 +1686,13 @@ async function testKeyImportCompleteUserSide() {
       webauthnSignature: initSig2,
       rawChallenge: rawChallenge2,
       userIntentJson: initIntentJson2,
+      kemPublicKey: Buffer.from(initKem2.publicKey).toString('hex'),
     });
     const initRes2 = await httpPost('/api/key/import/init', initBody2);
     const initParsed2 = parseAttestationResponse(initRes2);
     if (initParsed2 && initParsed2.data && initParsed2.data.sessionId) {
       const newSessionId = initParsed2.data.sessionId;
-      const newEnclavePublicKey = initParsed2.data.enclavePublicKey;
+      const newKemCiphertext = initParsed2.data.kemCiphertext;
 
       // 获取 complete 挑战值
       const challengeRes3 = await httpPost('/api/challenge', await buildRequest({
@@ -1714,12 +1704,11 @@ async function testKeyImportCompleteUserSide() {
       if (challengeParsed3 && challengeParsed3.data && challengeParsed3.data.challenge) {
         const rawChallenge3 = challengeParsed3.data.challenge;
 
-        // 客户端加密数据（用新会话的公钥）
-        const ecdhClient3 = crypto.createECDH('prime256v1');
-        ecdhClient3.generateKeys();
-        const peerPublicKey3 = ecdhClient3.getPublicKey('hex');
-        const sharedSecret3 = ecdhClient3.computeSecret(Buffer.from(newEnclavePublicKey, 'hex'));
-        const aesKey3 = crypto.createHash('sha256').update(sharedSecret3).digest();
+        // 客户端加密数据（解封装新会话的 KEM 密文派生会话密钥）
+        const kemSecret3 = ml_kem768.decapsulate(Buffer.from(newKemCiphertext, 'hex'), initKem2.secretKey);
+        const aesKey3 = Buffer.from(crypto.hkdfSync('sha256',
+          Buffer.from(kemSecret3),
+          Buffer.from('SGXW-PQC-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
         const iv3 = crypto.randomBytes(12);
         const cipher3 = crypto.createCipheriv('aes-256-gcm', aesKey3, iv3);
         const encrypted3 = Buffer.concat([cipher3.update('0x' + crypto.randomBytes(32).toString('hex'), 'utf8'), cipher3.final()]);
@@ -1744,7 +1733,6 @@ async function testKeyImportCompleteUserSide() {
         const mismatchCompleteBody = await buildRequest({
           userId: state.userId,
           sessionId: newSessionId,  // 实际 sessionId 是新会话
-          peerPublicKey: peerPublicKey3,
           encryptedData: encryptedData3,
           walletId: null,
           chains: [{ chainId: 1, coinType: 60 }],
@@ -1762,9 +1750,9 @@ async function testKeyImportCompleteUserSide() {
 }
 
 async function testKeyExportInit() {
-  console.log('\n=== 13. POST /api/key/export/init (ECDH, 批量多钱包) ===');
-  if (!state.walletId) { skip('key/export/init ECDH', 'no walletId'); return; }
-  if (!state.walletAddress) { skip('key/export/init ECDH', 'no wallet address'); return; }
+  console.log('\n=== 13. POST /api/key/export/init (PQC, 批量多钱包) ===');
+  if (!state.walletId) { skip('key/export/init PQC', 'no walletId'); return; }
+  if (!state.walletAddress) { skip('key/export/init PQC', 'no wallet address'); return; }
 
   // 先创建第二个钱包，用于测试多钱包批量导出
   let secondWalletId = null;
@@ -1810,14 +1798,10 @@ async function testKeyExportInit() {
     }
   }
 
-  // 混合 init：客户端传 peerPublicKey + peerKemPublicKey，SGX 以 ECDH+ML-KEM 合并秘密加密数据
-  const ecdhKeyPair = crypto.createECDH('prime256v1');
-  ecdhKeyPair.generateKeys();
-  state.ecdhClientKeyPair = ecdhKeyPair;
-  const peerPublicKey = ecdhKeyPair.getPublicKey('hex');
+  // PQC init：客户端传 kemPublicKey，SGX 向其封装秘密、派生会话密钥加密数据
   const clientKem = ml_kem768.keygen();
   state.clientKemSecretKey = clientKem.secretKey;
-  const peerKemPublicKey = Buffer.from(clientKem.publicKey).toString('hex');
+  const kemPublicKey = Buffer.from(clientKem.publicKey).toString('hex');
 
   // 构造 exportInfo 数组：
   //   - 第一个钱包：指定 address（只导出该地址对应的逻辑钱包）
@@ -1837,18 +1821,17 @@ async function testKeyExportInit() {
   }));
   const challengeParsed = parseAttestationResponse(challengeRes);
   if (!challengeParsed || !challengeParsed.data || !challengeParsed.data.challenge) {
-    skip('key/export/init ECDH', 'could not get challenge');
+    skip('key/export/init PQC', 'could not get challenge');
     return;
   }
   const rawChallenge = challengeParsed.data.challenge;
 
-  // 构造 userIntentJson（包含 exportInfo 数组 + peerPublicKey 防止中间人替换）
+  // 构造 userIntentJson（包含 exportInfo 数组 + kemPublicKey 防止中间人替换）
   const keyExportIntentJson = JSON.stringify({
     purpose: 'key_export',
     userId: state.userId,
     exportInfo,
-    peerPublicKey,
-    peerKemPublicKey,
+    kemPublicKey,
   });
 
   // 计算 intentHash = SHA256(rawChallenge + userIntentJson)，用 intentHash 签名
@@ -1863,54 +1846,50 @@ async function testKeyExportInit() {
     rawChallenge,
     userIntentJson: keyExportIntentJson,
     exportInfo,
-    peerPublicKey,
-    peerKemPublicKey,
+    kemPublicKey,
   });
   const res = await httpPost('/api/key/export/init', body);
-  assert(res.status === 200, 'key/export/init hybrid returns 200');
+  assert(res.status === 200, 'key/export/init PQC returns 200');
   const parsed = parseAttestationResponse(res);
-  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/export/init hybrid keyType=hybrid');
-  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/export/init hybrid has enclavePublicKey');
-  assert(parsed && parsed.data && parsed.data.kemCiphertext, 'key/export/init hybrid has kemCiphertext');
-  assert(parsed && parsed.data && parsed.data.encryptedData, 'key/export/init ECDH has encryptedData');
-  assert(parsed && parsed.data && !parsed.data.encryptedAESKey, 'key/export/init ECDH has NO encryptedAESKey');
+  assert(parsed && parsed.data && parsed.data.keyType === 'pqc', 'key/export/init PQC keyType=pqc');
+  assert(parsed && parsed.data && parsed.data.kemCiphertext, 'key/export/init PQC has kemCiphertext');
+  assert(parsed && parsed.data && parsed.data.encryptedData, 'key/export/init PQC has encryptedData');
+  assert(parsed && parsed.data && !parsed.data.encryptedAESKey, 'key/export/init PQC has NO encryptedAESKey');
 
   if (parsed && parsed.data) {
     state.exportSessionId = parsed.data.sessionId;
-    state.enclavePublicKey = parsed.data.enclavePublicKey;
-    console.log(`  [info] exportSessionId=${state.exportSessionId}, keyType=${parsed.data.keyType}, enclavePublicKey=${state.enclavePublicKey.substring(0, 20)}...`);
+    console.log(`  [info] exportSessionId=${state.exportSessionId}, keyType=${parsed.data.keyType}`);
   }
 
   // 验证可以用 ECDH 共享密钥解密钱包数据
   // 新格式：{ userId, wallets: [{ userId, walletId, wallets: [{ walletType, mnemonic, keys: [...] }] }] }
-  if (parsed && parsed.data && parsed.data.encryptedData && parsed.data.enclavePublicKey) {
+  if (parsed && parsed.data && parsed.data.encryptedData && parsed.data.kemCiphertext) {
     try {
-      const rawEcdhSecret = ecdhKeyPair.computeSecret(Buffer.from(parsed.data.enclavePublicKey, 'hex'));
       const kemSecret = ml_kem768.decapsulate(Buffer.from(parsed.data.kemCiphertext, 'hex'), state.clientKemSecretKey);
       const aesKey = Buffer.from(crypto.hkdfSync('sha256',
-        Buffer.concat([rawEcdhSecret, Buffer.from(kemSecret)]),
-        Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
+        Buffer.from(kemSecret),
+        Buffer.from('SGXW-PQC-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
 
       const ed = parsed.data.encryptedData;
       const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, Buffer.from(ed.iv, 'hex'));
       decipher.setAuthTag(Buffer.from(ed.authTag, 'hex'));
       const decrypted = Buffer.concat([decipher.update(Buffer.from(ed.ciphertext, 'hex')), decipher.final()]);
       const walletJson = JSON.parse(decrypted.toString('utf8'));
-      assert(walletJson.userId === state.userId, 'key/export/init ECDH: decrypted wallet has correct userId');
-      assert(Array.isArray(walletJson.wallets), 'key/export/init ECDH: decrypted data has wallets array');
-      assert(walletJson.wallets.length >= 1, 'key/export/init ECDH: decrypted wallets array has >= 1 entry');
+      assert(walletJson.userId === state.userId, 'key/export/init PQC: decrypted wallet has correct userId');
+      assert(Array.isArray(walletJson.wallets), 'key/export/init PQC: decrypted data has wallets array');
+      assert(walletJson.wallets.length >= 1, 'key/export/init PQC: decrypted wallets array has >= 1 entry');
       // 验证第一个容器的 walletId 正确
-      assert(walletJson.wallets[0].walletId === state.walletId, 'key/export/init ECDH: first wallet container walletId matches');
+      assert(walletJson.wallets[0].walletId === state.walletId, 'key/export/init PQC: first wallet container walletId matches');
       // 验证每个容器有 wallets 数组（逻辑钱包列表）
-      assert(Array.isArray(walletJson.wallets[0].wallets), 'key/export/init ECDH: first wallet container has wallets array');
+      assert(Array.isArray(walletJson.wallets[0].wallets), 'key/export/init PQC: first wallet container has wallets array');
       // 验证每个逻辑钱包有 keys 数组
-      assert(Array.isArray(walletJson.wallets[0].wallets[0].keys), 'key/export/init ECDH: first logical wallet has keys array');
+      assert(Array.isArray(walletJson.wallets[0].wallets[0].keys), 'key/export/init PQC: first logical wallet has keys array');
       if (secondWalletId && walletJson.wallets.length >= 2) {
-        assert(walletJson.wallets[1].walletId === secondWalletId, 'key/export/init ECDH: second wallet container walletId matches');
+        assert(walletJson.wallets[1].walletId === secondWalletId, 'key/export/init PQC: second wallet container walletId matches');
       }
-      console.log(`  [info] ECDH export decrypt success: userId=${walletJson.userId}, containers count=${walletJson.wallets.length}`);
+      console.log(`  [info] PQC export decrypt success: userId=${walletJson.userId}, containers count=${walletJson.wallets.length}`);
     } catch (err) {
-      assert(false, 'key/export/init ECDH: decrypt wallet data', err.message);
+      assert(false, 'key/export/init PQC: decrypt wallet data', err.message);
     }
   }
 }

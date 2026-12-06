@@ -2,11 +2,11 @@
  * 钱包导入模块
  * 两步导入流程：初始化密钥交换 → 接收加密数据并解密存储
  *
- * 支持四种密钥交换方式，由客户端在 init 时选定（传哪种用哪种）：
- * - 混合（默认）：ECDH + ML-KEM-768 并行协商，两份秘密合并派生会话密钥
- * - PQC：只用 ML-KEM-768 协商，SGX 生成 KEM 密钥对返回 KEM 公钥，会话密钥只由 KEM 共享秘密派生
- * - ECDH：SGX 生成 ECDH 密钥对，返回公钥；客户端用共享密钥加密数据
- * - RSA：客户端提供 RSA 公钥，SGX 生成 AES 密钥并用 RSA 加密返回；客户端用 AES 密钥加密数据
+ * 密钥交换只有三种方式，由客户端在 init 时传入的公钥字段名区分
+ * （必须传一种，传哪种用哪种）：
+ * - RSA：传 rsaPublicKey，SGX 生成 AES 密钥并用 RSA 加密返回；客户端用 AES 密钥加密数据
+ * - ECC：传 ecdhPublicKey（客户端 ECDH 公钥），SGX 生成临时密钥对当场派生共享密钥，返回 SGX 公钥
+ * - PQC：传 kemPublicKey（客户端 ML-KEM 公钥），SGX 向其封装秘密并派生会话密钥，返回 KEM 密文
  *
  * 支持批量导入：一次可导入多个钱包（私钥 + 助记词混合，可跨 userId）
  * walletId 规则（按 userId 分组）：
@@ -16,7 +16,7 @@
  */
 
 import crypto from 'crypto';
-import { deriveSharedSecret, deriveHybridSharedSecret, derivePqcSharedSecret, decapsulateHybrid, decapsulateKem, decrypt } from './ecdh.js';
+import { decrypt } from './ecdh.js';
 import { generateAccountPqcKeyPair } from '../pqc/account-keys.js';
 import { validateMnemonic, deriveWallet, privateKeyToAddress } from '../wallet-management/hd-wallet.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
@@ -44,34 +44,37 @@ export class KeyImporter {
   }
 
   /**
-   * 第一步：创建导入会话（客户端选哪种密钥交换就用哪种）
-   * - RSA 模式：传入 rsaPublicKey，返回 RSA 加密后的 AES 密钥（rsaPublicKey 优先于 keyType）
-   * - PQC 模式：keyType='pqc'，只用 ML-KEM-768 协商，返回 SGX KEM 公钥
-   * - ECDH 模式：keyType='ecdh'，返回 SGX ECDH 公钥
-   * - 混合模式（默认）：keyType='hybrid' 或不传 keyType，返回 SGX ECDH 公钥 + KEM 公钥
+   * 第一步：创建导入会话。密钥交换方式由客户端传入的公钥字段名区分，
+   * 必须且只能传一种：
+   * - 传 rsaPublicKey：RSA 模式，返回 RSA 加密后的 AES 密钥
+   * - 传 ecdhPublicKey：ECC 模式，返回 SGX 临时 ECDH 公钥
+   * - 传 kemPublicKey：PQC 模式，返回 KEM 密文
    *
    * @param {string} userId - 用户 ID
    * @param {string} importType - 'private_key' | 'mnemonic' | 'batch'
    * @param {number} expireSeconds - 会话过期时间（秒）
-   * @param {string} [rsaPublicKey] - 客户端 RSA 公钥（传入则走 RSA 流程）
-   * @param {string} [keyType] - 客户端选定的密钥交换方式：'hybrid' | 'pqc' | 'ecdh'
-   * @returns {Promise<Object>} ECDH: { sessionId, enclavePublicKey, keyType } | PQC: { sessionId, enclaveKemPublicKey, keyType } | 混合: { sessionId, enclavePublicKey, enclaveKemPublicKey, keyType } | RSA: { sessionId, encryptedAESKey, keyType }
+   * @param {Object} keyExchangeParams - { rsaPublicKey? | ecdhPublicKey? | kemPublicKey? } 三选一
+   * @returns {Promise<Object>} ECC: { sessionId, enclavePublicKey, keyType } | PQC: { sessionId, kemCiphertext, keyType } | RSA: { sessionId, encryptedAESKey, keyType }
    */
-  async initImport(userId, importType, expireSeconds, rsaPublicKey, keyType = null) {
-    const mode = rsaPublicKey ? 'rsa' : (keyType || 'hybrid');
+  async initImport(userId, importType, expireSeconds, keyExchangeParams = {}) {
+    const modes = [
+      ['rsa', keyExchangeParams.rsaPublicKey],
+      ['ecc', keyExchangeParams.ecdhPublicKey],
+      ['pqc', keyExchangeParams.kemPublicKey],
+    ].filter(([, v]) => !!v);
+    if (modes.length !== 1) {
+      throw new Error('Exactly one key exchange field is required for import: rsaPublicKey (RSA), ecdhPublicKey (ECC) or kemPublicKey (PQC)');
+    }
+    const mode = modes[0][0];
     console.log(`[KeyImporter] initImport: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, mode=${mode}`);
 
     let result;
-    if (rsaPublicKey) {
-      result = await this._sessionManager.createRSASession(userId, importType, expireSeconds, rsaPublicKey);
-    } else if (keyType === 'pqc') {
-      result = await this._sessionManager.createPqcSession(userId, importType, expireSeconds);
-    } else if (keyType === 'ecdh') {
-      result = await this._sessionManager.createECDHSession(userId, importType, expireSeconds);
-    } else if (keyType === 'hybrid' || keyType === null || keyType === undefined) {
-      result = await this._sessionManager.createHybridSession(userId, importType, expireSeconds);
+    if (mode === 'rsa') {
+      result = await this._sessionManager.createRSASession(userId, importType, expireSeconds, keyExchangeParams.rsaPublicKey);
+    } else if (mode === 'ecc') {
+      result = await this._sessionManager.createECDHSession(userId, importType, expireSeconds, keyExchangeParams.ecdhPublicKey);
     } else {
-      throw new Error(`Unsupported keyType for import: ${keyType}`);
+      result = await this._sessionManager.createPqcSession(userId, importType, expireSeconds, keyExchangeParams.kemPublicKey);
     }
 
     console.log(`[KeyImporter] initImport: session created, sessionId=${result.sessionId}, keyType=${result.keyType}`);
@@ -81,20 +84,17 @@ export class KeyImporter {
   /**
    * 第二步：接收加密数据，解密后批量存入钱包
    *
-   * 解密方式根据会话的 keyType 自动选择：
-   * - 混合：需要 peerPublicKey 与 kemCiphertext，两份秘密合并派生后解密
-   * - PQC：只需要 kemCiphertext，KEM 共享秘密单独派生后解密
-   * - ECDH：需要 peerPublicKey，通过共享密钥解密
-   * - RSA：无需 peerPublicKey，直接用存储的 AES 密钥解密
+   * 三种模式的会话行都直接存最终会话密钥（RSA 存 AES 密钥、ECC/PQC 存
+   * init 时派生好的共享密钥），本步统一取会话密钥解密，无需客户端再
+   * 提供任何密钥交换材料。
    *
    * @param {string} sessionId - 会话 ID
-   * @param {string|null} peerPublicKey - 对方 ECDH 公钥（hex），ECDH 模式必填，RSA 模式无需
    * @param {Object} encryptedData - 加密数据 { ciphertext, iv, authTag }（均为 hex）
    * @param {string|null} [walletId] - 钱包 ID（单个导入时使用，可选）
    * @param {Array<{chainId: number, coinType: number}>} [chains] - 链列表（单个导入时使用）
    * @returns {Promise<Object>} 导入结果
    */
-  async completeImport(sessionId, peerPublicKey, encryptedData, walletId, chains, allowedUserIds = null, kemCiphertext = null) {
+  async completeImport(sessionId, encryptedData, walletId, chains, allowedUserIds = null) {
     console.log(`[KeyImporter] completeImport: sessionId=${sessionId}`);
 
     // 1. 查找会话（校验过期）
@@ -105,33 +105,8 @@ export class KeyImporter {
     }
     console.log(`[KeyImporter] completeImport: session found, userId=${session.userId}, keyType=${session.keyType}, importType=${session.importType}`);
 
-    // 2. 根据 keyType 获取解密密钥
-    let decryptionKey;
-    if (session.keyType === 'hybrid') {
-      if (!peerPublicKey) {
-        throw new Error('peerPublicKey is required for hybrid mode');
-      }
-      if (!kemCiphertext) {
-        throw new Error('kemCiphertext is required for hybrid mode');
-      }
-      const material = JSON.parse(session.secretKey);
-      const kemSharedSecret = decapsulateHybrid(material.kemSecretKey, kemCiphertext);
-      decryptionKey = deriveHybridSharedSecret(material.ecdhPrivateKey, peerPublicKey, kemSharedSecret);
-    } else if (session.keyType === 'pqc') {
-      if (!kemCiphertext) {
-        throw new Error('kemCiphertext is required for PQC mode');
-      }
-      const kemSharedSecret = decapsulateKem(session.secretKey, kemCiphertext);
-      decryptionKey = derivePqcSharedSecret(kemSharedSecret);
-    } else if (session.keyType === 'ecdh') {
-      if (!peerPublicKey) {
-        throw new Error('peerPublicKey is required for ECDH mode');
-      }
-      decryptionKey = deriveSharedSecret(session.secretKey, peerPublicKey);
-    } else {
-      // RSA 模式：直接使用存储的 AES 密钥
-      decryptionKey = Buffer.from(session.secretKey, 'hex');
-    }
+    // 2. 解密密钥就是会话行里存的最终会话密钥（三种模式一致）
+    const decryptionKey = Buffer.from(session.secretKey, 'hex');
 
     // 3. AES-256-GCM 解密
     const decrypted = decrypt(

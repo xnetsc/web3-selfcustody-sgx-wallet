@@ -77,27 +77,17 @@ export function decrypt(key, ciphertext, iv, authTag) {
   return decrypted;
 }
 
-// ============ 混合密钥交换（ECDH P-256 + ML-KEM-768） ============
-//
-// 经典 ECDH 单独使用时，录下的会话密文在量子计算成熟后可被回溯解密
-// （harvest-now-decrypt-later）。混合模式让两条独立机制并行：ECDH 照常
-// 协商一份秘密，ML-KEM 再封装一份秘密，两份一起进 HKDF 派生会话密钥——
-// 任一机制单独被攻破，另一份秘密仍保证会话密钥不可得。每会话的 KEM
-// 钥匙都是临时生成、用后即弃，会话密钥带前向保密。
-
-const HYBRID_KDF_SALT = Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8');
 const PQC_KDF_SALT = Buffer.from('SGXW-PQC-KEY-v1', 'utf8');
 
 function toHex(buf) {
   return Buffer.from(buf).toString('hex');
 }
 
-// ============ 纯 PQC 密钥交换（ML-KEM-768） ============
+// ============ PQC 密钥交换（ML-KEM-768） ============
 //
-// 客户端选 PQC 模式时，密钥协商只用 ML-KEM 本身，不掺 ECDH：
-// 会话密钥 = HKDF-SHA256(KEM 共享秘密，盐 SGXW-PQC-KEY-v1)，与混合
-// 模式的派生盐分开，两条路径的会话密钥互不相干。KEM 钥匙每会话临时
-// 生成、用后即弃，带前向保密。
+// PQC 模式下密钥协商只用 ML-KEM 本身：
+// 会话密钥 = HKDF-SHA256(KEM 共享秘密，盐 SGXW-PQC-KEY-v1)。
+// KEM 钥匙每会话临时生成、用后即弃，带前向保密。
 
 /**
  * 生成 ML-KEM-768 密钥对
@@ -141,51 +131,4 @@ export function decapsulateKem(kemSecretKeyHex, kemCiphertextHex) {
  */
 export function derivePqcSharedSecret(kemSharedSecret) {
   return Buffer.from(crypto.hkdfSync('sha256', kemSharedSecret, PQC_KDF_SALT, Buffer.alloc(0), 32));
-}
-
-/**
- * 生成混合密钥材料：ECDH 密钥对 + ML-KEM-768 密钥对（各自独立随机）
- * @returns {{ ecdhPublicKey: string, ecdhPrivateKey: string, kemPublicKey: string, kemSecretKey: string }} 均为 hex
- */
-export function generateHybridKeyPair() {
-  const ecdh = generateECDHKeyPair();
-  const kem = generateKemKeyPair();
-  return {
-    ecdhPublicKey: ecdh.publicKey,
-    ecdhPrivateKey: ecdh.privateKey,
-    kemPublicKey: kem.kemPublicKey,
-    kemSecretKey: kem.kemSecretKey,
-  };
-}
-
-/**
- * 向对方的 ML-KEM 公钥封装一份共享秘密（混合模式与纯 PQC 模式共用同一封装原语）
- * @param {string} peerKemPublicKeyHex
- * @returns {{ kemCiphertext: string, kemSharedSecret: Buffer }}
- */
-export function encapsulateHybrid(peerKemPublicKeyHex) {
-  return encapsulateKem(peerKemPublicKeyHex);
-}
-
-/**
- * 用本方 ML-KEM 私钥解封装对方的密文，得到同一份共享秘密
- * @param {string} kemSecretKeyHex
- * @param {string} kemCiphertextHex
- * @returns {Buffer}
- */
-export function decapsulateHybrid(kemSecretKeyHex, kemCiphertextHex) {
-  return decapsulateKem(kemSecretKeyHex, kemCiphertextHex);
-}
-
-/**
- * 混合派生会话密钥：HKDF-SHA256(ECDH 原始秘密 ‖ KEM 共享秘密)
- * @param {string} ecdhPrivateKeyHex - 本方 ECDH 私钥（hex）
- * @param {string} peerEcdhPublicKeyHex - 对方 ECDH 公钥（hex）
- * @param {Buffer} kemSharedSecret - ML-KEM 共享秘密（封装或解封装所得）
- * @returns {Buffer} 32 字节会话密钥（用作 AES-256-GCM 密钥）
- */
-export function deriveHybridSharedSecret(ecdhPrivateKeyHex, peerEcdhPublicKeyHex, kemSharedSecret) {
-  const ecdhSecret = rawEcdhSecret(ecdhPrivateKeyHex, peerEcdhPublicKeyHex);
-  const ikm = Buffer.concat([ecdhSecret, kemSharedSecret]);
-  return Buffer.from(crypto.hkdfSync('sha256', ikm, HYBRID_KDF_SALT, Buffer.alloc(0), 32));
 }

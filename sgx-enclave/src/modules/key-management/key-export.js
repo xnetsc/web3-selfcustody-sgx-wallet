@@ -1,27 +1,23 @@
 /**
  * 私钥导出模块（两步导出流程）
  *
- * 支持四种密钥交换方式，流程相似；客户端传哪种公钥就用哪种协商：
- *
- * ECDH：
- *   第一步 initiateExport：客户端传 peerPublicKey → SGX 生成 ECDH 密钥对，用共享密钥加密钱包数据 →
- *     返回 enclavePublicKey + encryptedData + sessionId（客户端用自己的私钥+SGX公钥算出同样的共享密钥解密）
- *   第二步 confirmExport：客户端确认收到数据 → SGX 删除钱包+会话
- *
- * PQC：
- *   第一步 initiateExport：客户端只传 peerKemPublicKey → SGX 向其 ML-KEM-768 公钥封装一份共享秘密，
- *     会话密钥只由该份秘密派生，加密钱包数据 → 返回 kemCiphertext + encryptedData + sessionId
- *     （客户端用自己的 KEM 私钥解封装得到同一份秘密解密；不掺 ECDH）
- *   第二步 confirmExport：同上
- *
- * 混合：
- *   客户端同时传 peerPublicKey 与 peerKemPublicKey → ECDH 与 ML-KEM 两份秘密合并派生会话密钥，
- *     返回 enclavePublicKey + kemCiphertext + encryptedData + sessionId
+ * 密钥交换只有三种方式，由客户端传入的公钥字段名区分（必须且只能传一种）：
  *
  * RSA：
- *   第一步 initiateExport：客户端传 RSA 公钥 → SGX 生成 AES 密钥，加密钱包数据，用 RSA 公钥加密 AES 密钥 →
+ *   第一步 initiateExport：客户端传 rsaPublicKey → SGX 生成 AES 密钥，加密钱包数据，用 RSA 公钥加密 AES 密钥 →
  *     返回 encryptedAESKey + encryptedData + sessionId
  *   第二步 confirmExport：客户端确认收到数据 → SGX 删除钱包+会话
+ *
+ * ECC：
+ *   第一步 initiateExport：客户端传 ecdhPublicKey → SGX 生成临时 ECDH 密钥对，用共享密钥加密钱包数据 →
+ *     返回 enclavePublicKey + encryptedData + sessionId（客户端用自己的私钥+SGX公钥算出同样的共享密钥解密）
+ *   第二步 confirmExport：同上
+ *
+ * PQC：
+ *   第一步 initiateExport：客户端传 kemPublicKey → SGX 向其 ML-KEM-768 公钥封装一份共享秘密，
+ *     会话密钥只由该份秘密派生，加密钱包数据 → 返回 kemCiphertext + encryptedData + sessionId
+ *     （客户端用自己的 KEM 私钥解封装得到同一份秘密解密）
+ *   第二步 confirmExport：同上
  *
  * 所有模式的 complete 都只是通知 SGX 删除已导出的钱包数据，不返回任何加密数据。
  *
@@ -56,7 +52,7 @@
  */
 
 import crypto from 'crypto';
-import { generateECDHKeyPair, deriveSharedSecret, deriveHybridSharedSecret, derivePqcSharedSecret, encapsulateHybrid, encapsulateKem, encrypt } from './ecdh.js';
+import { generateECDHKeyPair, deriveSharedSecret, derivePqcSharedSecret, encapsulateKem, encrypt } from './ecdh.js';
 import { generateAESKey, encryptAESKeyWithRSA, validateAndDetectRSAPublicKey } from './rsa.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow, getMonotonicSqliteAfter } from '../../utils/monotonic-clock.js';
@@ -118,14 +114,13 @@ export class KeyExporter {
   /**
    * 第一步：发起批量导出（加密数据并返回）
    *
-   * ECDH 模式：客户端传 peerPublicKey → SGX 生成 ECDH 密钥对 → 算出共享密钥 → 加密钱包数据
-   *   返回 enclavePublicKey + encryptedWalletData + sessionId
-   * PQC 模式：客户端只传 peerKemPublicKey → SGX 向其封装共享秘密、单独派生会话密钥 → 加密钱包数据
-   *   返回 kemCiphertext + encryptedWalletData + sessionId
-   * 混合模式：客户端同时传 peerPublicKey 与 peerKemPublicKey → 两份秘密合并派生 → 加密钱包数据
-   *   返回 enclavePublicKey + kemCiphertext + encryptedWalletData + sessionId
+   * 密钥交换只有三种方式，由客户端传入的公钥字段名区分（必须且只能传一种）：
    * RSA 模式：客户端传 rsaPublicKey → SGX 生成 AES 密钥 → 加密钱包数据 → RSA 加密 AES 密钥
    *   返回 encryptedAESKey + encryptedWalletData + sessionId
+   * ECC 模式：客户端传 ecdhPublicKey → SGX 生成临时 ECDH 密钥对 → 算出共享密钥 → 加密钱包数据
+   *   返回 enclavePublicKey + encryptedWalletData + sessionId
+   * PQC 模式：客户端传 kemPublicKey → SGX 向其封装共享秘密、派生会话密钥 → 加密钱包数据
+   *   返回 kemCiphertext + encryptedWalletData + sessionId
    *
    * 导出粒度：
    *   - exportInfo 数组中每个元素指定一个 walletId 及其要导出的 addresses
@@ -134,11 +129,11 @@ export class KeyExporter {
    *
    * @param {string} userId - 用户 ID
    * @param {Array<{walletId: string, addresses: Array<{address: string, chainId: number}|string>}>} exportInfo - 导出信息数组
-   * @param {Object} keyExchangeParams - 密钥交换参数（传哪种公钥用哪种协商）
-   * @param {string} [keyExchangeParams.peerPublicKey] - 客户端 ECDH 公钥（hex），ECDH 模式必填、混合模式与 peerKemPublicKey 并传
-   * @param {string} [keyExchangeParams.peerKemPublicKey] - 客户端 ML-KEM-768 公钥（hex），只传它走 PQC 模式、与 peerPublicKey 并传走混合模式
-   * @param {string} [keyExchangeParams.rsaPublicKey] - 客户端 RSA 公钥（PEM 或 Base64 DER），RSA 模式必填
-   * @returns {Promise<Object>} ECDH: { sessionId, enclavePublicKey, encryptedWalletData, keyType } | PQC: { sessionId, kemCiphertext, encryptedWalletData, keyType } | 混合: { sessionId, enclavePublicKey, kemCiphertext, encryptedWalletData, keyType } | RSA: { sessionId, encryptedAESKey, encryptedWalletData, keyType }
+   * @param {Object} keyExchangeParams - 密钥交换参数（三选一，按字段名区分模式）
+   * @param {string} [keyExchangeParams.rsaPublicKey] - 客户端 RSA 公钥（PEM 或 Base64 DER）
+   * @param {string} [keyExchangeParams.ecdhPublicKey] - 客户端 ECDH 公钥（hex）
+   * @param {string} [keyExchangeParams.kemPublicKey] - 客户端 ML-KEM-768 公钥（hex）
+   * @returns {Promise<Object>} ECC: { sessionId, enclavePublicKey, encryptedWalletData, keyType } | PQC: { sessionId, kemCiphertext, encryptedWalletData, keyType } | RSA: { sessionId, encryptedAESKey, encryptedWalletData, keyType }
    */
   async initiateExport(userId, exportInfo, keyExchangeParams) {
     console.log(`[KeyExporter] initiateExport: userId=${userId}, exportInfo=${JSON.stringify(exportInfo)}`);
@@ -172,14 +167,17 @@ export class KeyExporter {
       throw new Error('keyExchangeParams is required');
     }
 
-    const isRSAMode = !!keyExchangeParams.rsaPublicKey;
-    if (!isRSAMode && !keyExchangeParams.peerPublicKey && !keyExchangeParams.peerKemPublicKey) {
-      throw new Error('Either peerPublicKey (ECDH), peerKemPublicKey (PQC) or rsaPublicKey (RSA) is required');
+    // 模式由传入的公钥字段名区分：必须且只能传一种
+    const modes = [
+      ['rsa', keyExchangeParams.rsaPublicKey],
+      ['ecc', keyExchangeParams.ecdhPublicKey],
+      ['pqc', keyExchangeParams.kemPublicKey],
+    ].filter(([, v]) => !!v);
+    if (modes.length !== 1) {
+      throw new Error('Exactly one key exchange field is required for export: rsaPublicKey (RSA), ecdhPublicKey (ECC) or kemPublicKey (PQC)');
     }
-    // 客户端传哪种公钥用哪种协商：同时给出 ECDH 与 ML-KEM 公钥走混合模式
-    // （两份秘密合并派生），只给 ML-KEM 公钥走纯 PQC 模式，只给 ECDH 公钥走 ECDH 模式
-    const isHybridMode = !isRSAMode && !!keyExchangeParams.peerPublicKey && !!keyExchangeParams.peerKemPublicKey;
-    const isPqcMode = !isRSAMode && !keyExchangeParams.peerPublicKey && !!keyExchangeParams.peerKemPublicKey;
+    const isRSAMode = modes[0][0] === 'rsa';
+    const isPqcMode = modes[0][0] === 'pqc';
 
     // 预先做纯内存校验（不涉及 DB）
     let rsaResult, keyType;
@@ -189,12 +187,10 @@ export class KeyExporter {
         throw new Error(`Invalid RSA public key: ${rsaResult.error}`);
       }
       keyType = rsaResult.keyType;
-    } else if (isHybridMode) {
-      keyType = 'hybrid';
     } else if (isPqcMode) {
       keyType = 'pqc';
     } else {
-      keyType = 'ecdh';
+      keyType = 'ecc';
     }
 
     // 账本导出护栏：密钥释放之前实时核对（公布集成员/专属充值地址拒绝导出）
@@ -279,25 +275,9 @@ export class KeyExporter {
 
         console.log(`[KeyExporter] initiateExport: success (RSA), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
         return { sessionId, keyType, encryptedWalletData, encryptedAESKey };
-      } else if (isHybridMode) {
-        // 混合加密：ECDH 临时钥匙 + 向客户端 ML-KEM 公钥封装，两份秘密合并派生
-        const keyPair = generateECDHKeyPair();
-        const { kemCiphertext, kemSharedSecret } = encapsulateHybrid(keyExchangeParams.peerKemPublicKey);
-        const sharedKey = deriveHybridSharedSecret(keyPair.privateKey, keyExchangeParams.peerPublicKey, kemSharedSecret);
-        const encryptedWalletData = encrypt(sharedKey, walletDataJson);
-
-        // 写入导出会话（同一事务内）
-        conn.query(
-          `INSERT INTO export_sessions (session_id, user_id, export_info, key_type, created_at, expires_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [sessionId, userId, exportInfoJson, keyType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(ttl), ts]
-        );
-
-        console.log(`[KeyExporter] initiateExport: success (hybrid), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
-        return { sessionId, keyType, enclavePublicKey: keyPair.publicKey, kemCiphertext, encryptedWalletData };
       } else if (isPqcMode) {
-        // 纯 PQC 加密：只向客户端 ML-KEM 公钥封装，会话密钥只由 KEM 共享秘密派生，不掺 ECDH
-        const { kemCiphertext, kemSharedSecret } = encapsulateKem(keyExchangeParams.peerKemPublicKey);
+        // PQC 加密：只向客户端 ML-KEM 公钥封装，会话密钥只由 KEM 共享秘密派生
+        const { kemCiphertext, kemSharedSecret } = encapsulateKem(keyExchangeParams.kemPublicKey);
         const sharedKey = derivePqcSharedSecret(kemSharedSecret);
         const encryptedWalletData = encrypt(sharedKey, walletDataJson);
 
@@ -311,9 +291,9 @@ export class KeyExporter {
         console.log(`[KeyExporter] initiateExport: success (PQC), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
         return { sessionId, keyType, kemCiphertext, encryptedWalletData };
       } else {
-        // ECDH 加密
+        // ECC 加密
         const keyPair = generateECDHKeyPair();
-        const sharedKey = deriveSharedSecret(keyPair.privateKey, keyExchangeParams.peerPublicKey);
+        const sharedKey = deriveSharedSecret(keyPair.privateKey, keyExchangeParams.ecdhPublicKey);
         const encryptedWalletData = encrypt(sharedKey, walletDataJson);
 
         // 写入导出会话（同一事务内）
@@ -323,7 +303,7 @@ export class KeyExporter {
           [sessionId, userId, exportInfoJson, keyType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(ttl), ts]
         );
 
-        console.log(`[KeyExporter] initiateExport: success (ECDH), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
+        console.log(`[KeyExporter] initiateExport: success (ECC), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
         return { sessionId, keyType, enclavePublicKey: keyPair.publicKey, encryptedWalletData };
       }
     }, userId);

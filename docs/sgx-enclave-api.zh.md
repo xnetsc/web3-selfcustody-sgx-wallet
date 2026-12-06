@@ -209,9 +209,8 @@ webauthnSignature = Passkey.sign(intentHash)
 | `wallet_delete` | `{ purpose, userId, walletId }` | 指定要删除的钱包 ID |
 | `passkey_delete` | `{ purpose, userId, credentialIdsToDelete }` | 指定要删除的凭证 ID 列表 |
 | `wallet_entry_delete` | `{ purpose, userId, walletId, address }` | 指定要删除的逻辑钱包地址 |
-| `key_export`（混合） | `{ purpose, userId, exportInfo, peerPublicKey, peerKemPublicKey }` | `exportInfo` 为 `[{walletId, addresses}]` 数组，`addresses` 为空时导出该 walletId 下所有私钥；`addresses` 元素可为纯地址字符串或 `{address, chainId}` 对象（精确匹配指定链）；`peerPublicKey` 为客户端 ECDH 公钥（hex），防止中间人替换 |
-| `key_export`（PQC） | `{ purpose, userId, exportInfo, peerKemPublicKey }` | 只传 `peerKemPublicKey`（客户端 ML-KEM-768 公钥，hex）即选 PQC 模式：密钥协商只用 ML-KEM；`exportInfo` 语义同上；`peerKemPublicKey` 纳入意图防中间人替换 |
-| `key_export`（ECDH） | `{ purpose, userId, exportInfo, peerPublicKey }` | 只传 `peerPublicKey` 即选 ECDH 模式；`exportInfo` 语义同上 |
+| `key_export`（ECC） | `{ purpose, userId, exportInfo, ecdhPublicKey }` | `exportInfo` 为 `[{walletId, addresses}]` 数组，`addresses` 为空时导出该 walletId 下所有私钥；`addresses` 元素可为纯地址字符串或 `{address, chainId}` 对象（精确匹配指定链）；`ecdhPublicKey` 为客户端 ECDH 公钥（hex），纳入意图防止中间人替换 |
+| `key_export`（PQC） | `{ purpose, userId, exportInfo, kemPublicKey }` | `kemPublicKey` 为客户端 ML-KEM-768 公钥（hex）；`exportInfo` 语义同上；`kemPublicKey` 纳入意图防中间人替换 |
 | `key_export`（RSA） | `{ purpose, userId, exportInfo, rsaPublicKey }` | `exportInfo` 为 `[{walletId, addresses}]` 数组，`addresses` 为空时导出该 walletId 下所有私钥；`addresses` 元素可为纯地址字符串或 `{address, chainId}` 对象（精确匹配指定链）；`rsaPublicKey` 为客户端 RSA 公钥（PEM 原始字符串），防止中间人替换 |
 | `key_export_confirm` | `{ purpose, userId, sessionId }` | 确认已收到数据并授权删除钱包，`sessionId` 防止被替换 |
 | `evidence_query` | `{ purpose, userId, authorizationId? }` | 查询特定授权时需提供 authorizationId |
@@ -221,7 +220,7 @@ webauthnSignature = Passkey.sign(intentHash)
 > **重要**：
 > - `userIntentJson` 在**业务接口**（非此接口）的 payload 中传入，此接口不需要 `userIntentJson`。
 > - `userIntentJson` 中的值不允许转换，服务端直接与实际请求参数比对，不一致则拒绝。
-> - `key_export` 的 `peerPublicKey`/`rsaPublicKey` 必须纳入 `userIntentJson`，防止中间人替换密钥交换参数。
+> - `key_export` 的本次模式公钥字段（`rsaPublicKey` / `ecdhPublicKey` / `kemPublicKey`）必须纳入 `userIntentJson`，防止中间人替换密钥交换参数。
 > - `intentHash = SHA256(rawChallenge + userIntentJson)`，客户端用此哈希作为 WebAuthn challenge 签名。
 
 **data 字段（JSON.parse 后）**：
@@ -650,12 +649,13 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 
 ## 12. POST /api/key/import/init
 
-密钥导入第一步。初始化密钥交换会话，密钥交换模式由客户端选定——传哪种用哪种：
+密钥导入第一步。初始化密钥交换会话。密钥交换只有三种模式，由客户端传入的公钥字段名区分——必须传一种，且只能传一种：
 
-- **混合模式（默认）**：不传 `rsaPublicKey` 与 `keyType`（或传 `keyType: "hybrid"`），Enclave 生成 ECDH 密钥对（prime256v1）**与** ML-KEM-768 密钥对，两把公钥都返回。客户端向 Enclave 的 KEM 公钥封装一份共享秘密，会话密钥由 HKDF-SHA256(ECDH 原始秘密 ‖ KEM 共享秘密) 派生——任一机制单独被攻破，传输中的私钥仍受另一份秘密保护。
-- **PQC 模式**：传 `keyType: "pqc"`，Enclave 只生成 ML-KEM-768 密钥对，返回 `enclaveKemPublicKey`。密钥协商只用 ML-KEM（不掺 ECDH）：会话密钥由 HKDF-SHA256(KEM 共享秘密，盐 `SGXW-PQC-KEY-v1`) 派生。
-- **ECDH 模式**：传 `keyType: "ecdh"`，Enclave 只生成 ECDH 密钥对（prime256v1），返回 `enclavePublicKey`；密钥协商只用 ECDH。
-- **RSA 模式**：传入 `rsaPublicKey`（客户端 RSA 公钥，PEM 或 Base64 DER），Enclave 生成 256 位 AES 密钥，用 RSA/PKCS1Padding（PKCS#1 v1.5）加密后返回。客户端用自己的 RSA 私钥解密得到 AES 密钥，用于后续数据加密。`rsaPublicKey` 优先于 `keyType`。
+- **RSA 模式**：传 `rsaPublicKey`（客户端 RSA 公钥，PEM 或 Base64 DER），Enclave 生成 256 位 AES 密钥，用 RSA/PKCS1Padding（PKCS#1 v1.5）加密后返回。客户端用自己的 RSA 私钥解密得到 AES 密钥，用于后续数据加密。
+- **ECC 模式**：传 `ecdhPublicKey`（客户端自己的 ECDH 公钥，prime256v1），Enclave 生成临时 ECDH 密钥对、当场派生共享会话密钥并随会话存储，返回 Enclave 公钥。客户端以自己的私钥与返回公钥派生出同一会话密钥。
+- **PQC 模式**：传 `kemPublicKey`（客户端自己的 ML-KEM-768 公钥），Enclave 向其封装一份共享秘密、派生会话密钥（HKDF-SHA256(KEM 共享秘密，盐 `SGXW-PQC-KEY-v1`)）随会话存储，返回 KEM 密文。客户端以自己的 KEM 私钥解封装、派生出同一会话密钥。
+
+三个字段一个都不传、或传两个以上，直接拒绝。
 
 支持的 RSA 公钥位数：1024、2048、3072（自动从公钥检测，无需额外指定）。
 
@@ -673,21 +673,21 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 |------|------|------|------|
 | `userId` | string | 是 | 用户 ID |
 | `importType` | string | 是 | 导入类型：`private_key`（纯私钥）、`mnemonic`（助记词）或 `batch`（批量） |
-| `rsaPublicKey` | string | 否 | 客户端 RSA 公钥（PEM 或 Base64 DER）。传入则走 RSA 模式（优先于 `keyType`） |
-| `keyType` | string | 否 | 客户端选定的密钥交换模式：`"hybrid"`（不传时默认）、`"pqc"`（只用 ML-KEM-768）、`"ecdh"`（只用 ECDH） |
+| `rsaPublicKey` | string | 三选一 | 客户端 RSA 公钥（PEM 或 Base64 DER）——选 RSA 模式 |
+| `ecdhPublicKey` | string | 三选一 | 客户端 ECDH 公钥（prime256v1，hex，04 开头未压缩格式）——选 ECC 模式 |
+| `kemPublicKey` | string | 三选一 | 客户端 ML-KEM-768 公钥（hex）——选 PQC 模式 |
 | `credentialId` | string | 是 | Passkey 凭证 ID（base64url 编码） |
 | `webauthnSignature` | object | 是 | WebAuthn 断言签名（格式见上方"WebAuthn 签名格式"），challenge = intentHash |
 | `rawChallenge` | string | 是 | 从 `/api/challenge` 获取的原始挑战值（base64url） |
 | `userIntentJson` | string | 是 | 用户意图 JSON 字符串：`{ purpose: "key_import_init", userId, importType }` |
 
-**data 字段（JSON.parse 后，混合模式）**：
+**data 字段（JSON.parse 后，ECC 模式）**：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `sessionId` | string | 会话 ID |
-| `keyType` | string | 固定 `"hybrid"` |
-| `enclavePublicKey` | string | Enclave 的 ECDH 公钥（prime256v1，未压缩格式 hex，04 开头） |
-| `enclaveKemPublicKey` | string | Enclave 的 ML-KEM-768 公钥（hex） |
+| `keyType` | string | 固定 `"ecc"` |
+| `enclavePublicKey` | string | Enclave 的临时 ECDH 公钥（prime256v1，未压缩格式 hex，04 开头） |
 
 **data 字段（JSON.parse 后，PQC 模式）**：
 
@@ -695,15 +695,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 |------|------|------|
 | `sessionId` | string | 会话 ID |
 | `keyType` | string | 固定 `"pqc"` |
-| `enclaveKemPublicKey` | string | Enclave 的 ML-KEM-768 公钥（hex） |
-
-**data 字段（JSON.parse 后，ECDH 模式）**：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `sessionId` | string | 会话 ID |
-| `keyType` | string | 固定 `"ecdh"` |
-| `enclavePublicKey` | string | Enclave 的 ECDH 公钥（prime256v1，未压缩格式 hex，04 开头） |
+| `kemCiphertext` | string | 向客户端 `kemPublicKey` 封装得到的 ML-KEM-768 密文（hex） |
 
 **data 字段（JSON.parse 后，RSA 模式）**：
 
@@ -719,11 +711,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 
 密钥导入第二步。客户端用对称密钥加密私钥/助记词后提交，Enclave 解密并存储。
 
-解密方式由会话的 `keyType` 自动决定：
-- **混合**：需传 `peerPublicKey` 与 `kemCiphertext`（向会话 `enclaveKemPublicKey` 封装的 ML-KEM 密文），服务端合并两份秘密派生会话密钥解密
-- **PQC**：只需传 `kemCiphertext`，服务端解封装后由 KEM 共享秘密单独派生会话密钥解密
-- **ECDH**：只需传 `peerPublicKey`，服务端由 ECDH 共享秘密派生会话密钥解密
-- **RSA**：无需 `peerPublicKey`，服务端用已存储的 AES 密钥解密
+三种模式在本步都不再需要任何密钥交换材料：会话密钥在 init 时已经定下（RSA 随会话存 AES 密钥，ECC/PQC 随会话存派生好的共享密钥），服务端直接用会话里存的密钥解密。
 
 **安全要求**：强制要求用户 WebAuthn Passkey 签名，`sessionId` 必须纳入 `userIntentJson` 防止中途替换。
 
@@ -738,8 +726,6 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `sessionId` | string | 是 | 初始化时返回的会话 ID（必须与 `userIntentJson.sessionId` 一致） |
-| `peerPublicKey` | string | 混合与 ECDH 模式必填 | 客户端的 ECDH 公钥（hex，04 开头未压缩格式），PQC 与 RSA 模式不需要 |
-| `kemCiphertext` | string | 混合与 PQC 模式必填 | 向会话 `enclaveKemPublicKey` 封装得到的 ML-KEM-768 密文（hex），ECDH 与 RSA 模式不需要 |
 | `encryptedData` | object | 是 | AES-256-GCM 加密后的私钥/助记词数据 |
 | `walletId` | string | 否 | 钱包 ID。不传则随机生成 |
 | `chains` | object[] | 否 | 链配置数组（助记词导入时用于派生多链地址） |
@@ -771,13 +757,13 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 
 ## 14. POST /api/key/export/init
 
-密钥导出第一步。初始化批量密钥交换会话，加密多个钱包数据并一次性返回。需 WebAuthn 签名确认。支持四种模式，都在 init 时加密并返回数据；客户端传哪种公钥就用哪种协商：
+密钥导出第一步。初始化批量密钥交换会话，加密多个钱包数据并一次性返回。需 WebAuthn 签名确认。三种模式都在 init 时加密并返回数据。密钥交换只有三种模式，由客户端传入的公钥字段名区分——必须传一种，且只能传一种：
 
-- **混合模式**：传 `peerPublicKey` **与** `peerKemPublicKey`，Enclave 生成临时 ECDH 密钥对并向客户端 ML-KEM-768 公钥封装共享秘密，会话密钥由 HKDF-SHA256(ECDH 原始秘密 ‖ KEM 共享秘密) 派生。返回 `enclavePublicKey` + `kemCiphertext` + `encryptedData`。
-- **PQC 模式**：只传 `peerKemPublicKey`，Enclave 向客户端 ML-KEM-768 公钥封装共享秘密，会话密钥只由该份秘密派生（HKDF-SHA256，盐 `SGXW-PQC-KEY-v1`）——协商只用 ML-KEM，不掺 ECDH。返回 `kemCiphertext` + `encryptedData`。
-- **ECDH 模式**：只传 `peerPublicKey`，Enclave 生成 ECDH 密钥对，算出共享密钥加密钱包数据，返回 `enclavePublicKey` + `encryptedData`。
 - **RSA 模式**：传 `rsaPublicKey`，Enclave 生成 AES-256 密钥加密钱包数据，RSA/PKCS1Padding 加密 AES 密钥，返回 `encryptedAESKey` + `encryptedData`。
-- 三种公钥至少传一种（`peerPublicKey`、`peerKemPublicKey` 或 `rsaPublicKey`），优先 `rsaPublicKey`。
+- **ECC 模式**：传 `ecdhPublicKey`，Enclave 生成临时 ECDH 密钥对，算出共享密钥加密钱包数据，返回 `enclavePublicKey` + `encryptedData`。
+- **PQC 模式**：传 `kemPublicKey`，Enclave 向客户端 ML-KEM-768 公钥封装共享秘密，会话密钥只由该份秘密派生（HKDF-SHA256，盐 `SGXW-PQC-KEY-v1`）。返回 `kemCiphertext` + `encryptedData`。
+
+三个字段一个都不传、或传两个以上，直接拒绝。
 
 **批量导出说明**：
 - `exportInfo` 是一个数组，每个元素指定一个 `walletId` 及其要导出的 `addresses`
@@ -789,11 +775,11 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 
 **前置步骤**：
 1. 调用 `/api/challenge`（purpose=`key_export`）获取 `rawChallenge`（纯随机数）
-2. 构造 `userIntentJson`（混合：`{ purpose, userId, exportInfo, peerPublicKey, peerKemPublicKey }`；PQC：`{ purpose, userId, exportInfo, peerKemPublicKey }`；ECDH：`{ purpose, userId, exportInfo, peerPublicKey }`；或 RSA：`{ purpose, userId, exportInfo, rsaPublicKey }`）
+2. 构造 `userIntentJson`（RSA：`{ purpose, userId, exportInfo, rsaPublicKey }`；ECC：`{ purpose, userId, exportInfo, ecdhPublicKey }`；或 PQC：`{ purpose, userId, exportInfo, kemPublicKey }`）
 3. 计算 `intentHash = SHA256(rawChallenge + userIntentJson)`，用 Passkey 对 `intentHash` 签名
 4. 调用本接口，携带 `rawChallenge + userIntentJson + webauthnSignature`
 
-> **注意**：`peerPublicKey`/`rsaPublicKey` 必须纳入 `userIntentJson`，防止中间人替换密钥交换参数。`exportInfo` 也必须纳入 `userIntentJson`，防止平台替换导出范围。
+> **注意**：本次模式对应的公钥字段（`rsaPublicKey` / `ecdhPublicKey` / `kemPublicKey`）必须纳入 `userIntentJson`，防止中间人替换密钥交换参数。`exportInfo` 也必须纳入 `userIntentJson`，防止平台替换导出范围。
 
 **payload 字段定义**：
 
@@ -803,11 +789,11 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 | `credentialId` | string | 是 | Passkey 凭证 ID |
 | `webauthnSignature` | object | 是 | WebAuthn 断言签名（格式见上方"WebAuthn 签名格式"），challenge = intentHash |
 | `rawChallenge` | string | 是 | 从 `/api/challenge` 获取的原始挑战值（base64url） |
-| `userIntentJson` | string | 是 | 用户意图 JSON 字符串（含 exportInfo、peerPublicKey 或 rsaPublicKey） |
+| `userIntentJson` | string | 是 | 用户意图 JSON 字符串（含 exportInfo 与本次模式的公钥字段） |
 | `exportInfo` | array | 是 | 导出信息数组（必须与 `userIntentJson.exportInfo` 一致） |
-| `peerPublicKey` | string | 混合/ECDH 时必填 | 客户端的 ECDH 公钥（hex，04 开头），与 `peerKemPublicKey` 并传选混合模式、只传选 ECDH 模式（必须与 `userIntentJson.peerPublicKey` 完全一致） |
-| `peerKemPublicKey` | string | 混合/PQC 时必填 | 客户端 ML-KEM-768 公钥（hex），只传它选 PQC 模式（协商只用 ML-KEM）、与 `peerPublicKey` 并传选混合模式（必须与 `userIntentJson.peerKemPublicKey` 完全一致） |
-| `rsaPublicKey` | string | RSA 时必填 | 客户端 RSA 公钥（PEM 或 Base64 DER），优先于另外两种（必须与 `userIntentJson.rsaPublicKey` 完全一致） |
+| `rsaPublicKey` | string | 三选一 | 客户端 RSA 公钥（PEM 或 Base64 DER）——选 RSA 模式（必须与 `userIntentJson.rsaPublicKey` 完全一致） |
+| `ecdhPublicKey` | string | 三选一 | 客户端 ECDH 公钥（hex，04 开头）——选 ECC 模式（必须与 `userIntentJson.ecdhPublicKey` 完全一致） |
+| `kemPublicKey` | string | 三选一 | 客户端 ML-KEM-768 公钥（hex）——选 PQC 模式（必须与 `userIntentJson.kemPublicKey` 完全一致） |
 
 `exportInfo` 数组元素字段：
 
@@ -823,14 +809,13 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 | 纯地址字符串 | `"0x1234..."` | 导出该地址在所有链上的私钥 |
 | `{address, chainId}` 对象 | `{"address": "0x1234...", "chainId": 1}` | 精确导出指定链（chainId=1 即 ETH 主网）上的私钥 |
 
-**data 字段（JSON.parse 后，混合模式）**：
+**data 字段（JSON.parse 后，ECC 模式）**：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `sessionId` | string | 导出会话 ID |
-| `keyType` | string | 固定 `"hybrid"` |
-| `enclavePublicKey` | string | Enclave 的 ECDH 公钥（prime256v1，未压缩 hex） |
-| `kemCiphertext` | string | 向客户端 `peerKemPublicKey` 封装的 ML-KEM-768 密文（hex） |
+| `keyType` | string | 固定 `"ecc"` |
+| `enclavePublicKey` | string | Enclave 的临时 ECDH 公钥（prime256v1，未压缩 hex） |
 | `encryptedData` | object | AES-256-GCM 加密的钱包数据（含 ciphertext, iv, authTag） |
 
 **data 字段（JSON.parse 后，PQC 模式）**：
@@ -839,16 +824,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 |------|------|------|
 | `sessionId` | string | 导出会话 ID |
 | `keyType` | string | 固定 `"pqc"` |
-| `kemCiphertext` | string | 向客户端 `peerKemPublicKey` 封装的 ML-KEM-768 密文（hex） |
-| `encryptedData` | object | AES-256-GCM 加密的钱包数据（含 ciphertext, iv, authTag） |
-
-**data 字段（JSON.parse 后，ECDH 模式）**：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `sessionId` | string | 导出会话 ID |
-| `keyType` | string | 固定 `"ecdh"` |
-| `enclavePublicKey` | string | Enclave 的 ECDH 公钥（prime256v1，未压缩 hex） |
+| `kemCiphertext` | string | 向客户端 `kemPublicKey` 封装的 ML-KEM-768 密文（hex） |
 | `encryptedData` | object | AES-256-GCM 加密的钱包数据（含 ciphertext, iv, authTag） |
 
 **data 字段（JSON.parse 后，RSA 模式）**：
@@ -1227,9 +1203,9 @@ webauthnSignature = Passkey.sign(intentHash)
 
 | 场景 | 曲线 |
 |------|------|
-| 导入/导出密钥交换 | 混合：prime256v1 (P-256) ECDH + ML-KEM-768，HKDF-SHA256 合并派生 |
+| 导入/导出密钥交换 | 三种模式由客户端按字段名选定：RSA（RSA/PKCS1Padding 包裹 AES 密钥）、ECC（prime256v1 ECDH）、PQC（ML-KEM-768，HKDF-SHA256 派生） |
 | WebAuthn 签名 | P-256 (secp256r1) |
-| 平台签名 | secp256k1 |
+| 平台签名 | ML-DSA-65 |
 | 链上交易签名 | secp256k1 |
 
 ---

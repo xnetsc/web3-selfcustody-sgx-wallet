@@ -2,11 +2,10 @@
  * 私钥导入流程 API
  * 两步导入：初始化（密钥交换）→ 完成导入（解密并存储）
  *
- * 支持四种密钥交换方式，由客户端选定（传哪种用哪种）：
- * - 混合（默认）：不传 rsaPublicKey 与 keyType，返回 SGX ECDH 公钥 + ML-KEM 公钥
- * - PQC：传 keyType='pqc'，只用 ML-KEM-768 协商，返回 SGX KEM 公钥
- * - ECDH：传 keyType='ecdh'，返回 SGX ECDH 公钥（prime256v1）
- * - RSA：传入 rsaPublicKey，返回 RSA 加密后的 AES-256 密钥
+ * 密钥交换只有三种方式，由客户端传入的公钥字段名区分（必须传一种）：
+ * - RSA：传 rsaPublicKey，返回 RSA 加密后的 AES-256 密钥
+ * - ECC：传 ecdhPublicKey（客户端 ECDH 公钥），返回 SGX 临时 ECDH 公钥（prime256v1）
+ * - PQC：传 kemPublicKey（客户端 ML-KEM 公钥），返回 KEM 密文
  * 加密使用 AES-256-GCM
  *
  * 两步操作均强制要求用户 WebAuthn Passkey 签名，平台无法绕过用户授权静默导入私钥。
@@ -46,11 +45,11 @@ export class KeyImportHandler {
    *
    * 强制要求用户 WebAuthn Passkey 签名。
    *
-   * payload JSON: { userId, credentialId, importType, webauthnSignature, rawChallenge, userIntentJson, rsaPublicKey?, keyType? }
-   * - 传入 rsaPublicKey：RSA 模式，返回 encryptedAESKey
-   * - 传 keyType='pqc'：PQC 模式，只用 ML-KEM 协商，返回 enclaveKemPublicKey
-   * - 传 keyType='ecdh'：ECDH 模式，返回 enclavePublicKey
-   * - 都不传（或 keyType='hybrid'）：混合模式，返回 enclavePublicKey + enclaveKemPublicKey
+   * payload JSON: { userId, credentialId, importType, webauthnSignature, rawChallenge, userIntentJson, rsaPublicKey? | ecdhPublicKey? | kemPublicKey? }
+   * - 传 rsaPublicKey：RSA 模式，返回 encryptedAESKey
+   * - 传 ecdhPublicKey：ECC 模式，返回 enclavePublicKey
+   * - 传 kemPublicKey：PQC 模式，返回 kemCiphertext
+   * - 三个公钥字段必须且只能传一个
    * - TTL 由服务端 runtimeParams.session.importTtlSeconds 控制（默认 300 秒），调用方不可指定
    *
    * userIntentJson: { purpose: "key_import_init", userId, importType }
@@ -100,30 +99,29 @@ export class KeyImportHandler {
       console.log(`[KeyImport] handleInit: WebAuthn verification passed`);
     }
 
-    // 4. 创建导入会话（客户端传哪种密钥交换参数就用哪种：rsaPublicKey → RSA，
-    //    keyType='pqc'/'ecdh' → 对应单算法协商，都不传 → 混合）
+    // 4. 创建导入会话（按客户端传入的公钥字段名选模式，必须且只能传一种）
     const session = await this._keyImporter.initImport(
       request.userId,
       request.importType,
       this._keyImporter._importTtlSeconds,
-      request.rsaPublicKey || null,
-      request.keyType || null
+      {
+        rsaPublicKey: request.rsaPublicKey,
+        ecdhPublicKey: request.ecdhPublicKey,
+        kemPublicKey: request.kemPublicKey,
+      }
     );
 
     console.log(`[KeyImport] handleInit: session created, sessionId=${session.sessionId}, keyType=${session.keyType}`);
 
-    // 5. 构建响应（根据 keyType 返回不同字段）
+    // 5. 构建响应（根据模式返回不同字段）
     const response = {
       sessionId: session.sessionId,
       keyType: session.keyType,
     };
 
-    if (session.keyType === 'hybrid') {
-      response.enclavePublicKey = session.enclavePublicKey;
-      response.enclaveKemPublicKey = session.enclaveKemPublicKey;
-    } else if (session.keyType === 'pqc') {
-      response.enclaveKemPublicKey = session.enclaveKemPublicKey;
-    } else if (session.keyType === 'ecdh') {
+    if (session.keyType === 'pqc') {
+      response.kemCiphertext = session.kemCiphertext;
+    } else if (session.keyType === 'ecc') {
       response.enclavePublicKey = session.enclavePublicKey;
     } else {
       response.encryptedAESKey = session.encryptedAESKey;
@@ -137,11 +135,8 @@ export class KeyImportHandler {
    *
    * 强制要求用户 WebAuthn Passkey 签名。
    *
-   * payload JSON: { sessionId, userId, credentialId, webauthnSignature, rawChallenge, userIntentJson, encryptedData, peerPublicKey?, kemCiphertext?, walletId?, chains? }
-   * - 混合模式：peerPublicKey 与 kemCiphertext 都必填
-   * - PQC 模式：kemCiphertext 必填，peerPublicKey 无需
-   * - ECDH 模式：peerPublicKey 必填
-   * - RSA 模式：peerPublicKey 无需（当前会话已存储 AES 密钥）
+   * payload JSON: { sessionId, userId, credentialId, webauthnSignature, rawChallenge, userIntentJson, encryptedData, walletId?, chains? }
+   * - 三种模式在本步都不再需要密钥交换材料：会话密钥已在 init 时定下并存于会话行
    *
    * userIntentJson 绑定 userId、sessionId、walletId、chains，防止平台篡改关键参数：
    * - userId：防止平台替换成另一个用户（与 Passkey 归属绑定）
@@ -211,16 +206,14 @@ export class KeyImportHandler {
       console.log(`[KeyImport] handleComplete: WebAuthn verification passed`);
     }
 
-    // 4. 完成导入（根据会话 keyType 自动选择解密方式；
+    // 4. 完成导入（会话密钥已在 init 时定下，本步直接解密；
     //    应急批量导入时 allowedUserIds 约束每个条目的目标用户，越界整笔回滚）
     const result = await this._keyImporter.completeImport(
       request.sessionId,
-      request.peerPublicKey || null,
       request.encryptedData,
       request.walletId,
       request.chains,
-      emergencyAllowedUserIds,
-      request.kemCiphertext || null
+      emergencyAllowedUserIds
     );
 
     // 应急路径：为实际导入到的每个用户各记一次使用并各写一条执行日志

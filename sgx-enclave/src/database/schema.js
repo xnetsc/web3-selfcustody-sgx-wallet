@@ -106,7 +106,7 @@ export const CREATE_IMPORT_SESSIONS_SQL = `
 CREATE TABLE IF NOT EXISTS import_sessions (
     session_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
-    key_type TEXT NOT NULL DEFAULT 'ecdh',
+    key_type TEXT NOT NULL DEFAULT 'ecc',
     secret_key TEXT NOT NULL,
     import_type TEXT NOT NULL CHECK (import_type IN ('private_key', 'mnemonic', 'batch')),
     created_at TEXT NOT NULL,
@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS export_sessions (
     session_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
     export_info TEXT NOT NULL,
-    key_type TEXT NOT NULL DEFAULT 'ecdh',
+    key_type TEXT NOT NULL DEFAULT 'ecc',
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     _hlc TEXT NOT NULL DEFAULT '0',
