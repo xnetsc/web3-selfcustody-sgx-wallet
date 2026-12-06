@@ -2,8 +2,9 @@
  * PQC 声明门端到端测试 —— 两个真实 SyncManager（WSS）+ 真实 PqcIdentity
  *
  * 强制模式下注入 PQC 身份与合约客户端后，注册前的身份验证改走 PQC
- * 声明：双方在连接建立后互发声明（绑定各自证书公钥哈希），验签并以
- * 合约生效登记比对度量与公钥，通过才注册。
+ * 声明：声明只内嵌在证书里（原 Quote 的扩展位），握手后验对端证书
+ * 内嵌的声明（验签 + 绑定证书公钥哈希 + 合约生效登记比对），通过
+ * 才注册；对端证书没有内嵌 PQC 声明即拒绝，声明以消息发来不算。
  *   场景 1：登记齐全 → 双向注册成功（peer 出现在对方的连接表里）
  *   场景 2：登记缺失（合约查不到生效条目）→ 双方都不注册，连接关闭
  *
@@ -66,12 +67,15 @@ function makeRegistryStub(identities, registered) {
   };
 }
 
-async function makeNode({ which, port, peerUrls, registry, identity, allowNonRaTls = false }) {
-  const { certPem, keyPem } = await generateRaTlsCertificate({
-    produceQuote: async () => null,
-    subjectCommonName: 'SGX RA-TLS',
-    validityDays: 365,
-  });
+async function makeNode({ which, port, peerUrls, registry, identity, allowNonRaTls = false, legacyCert = false }) {
+  // 默认 PQC 证书（声明内嵌）；legacyCert 时用旧 ECDSA 证书（无内嵌声明）
+  const { certPem, keyPem } = legacyCert
+    ? await generateRaTlsCertificate({
+        produceQuote: async () => null,
+        subjectCommonName: 'SGX RA-TLS',
+        validityDays: 365,
+      })
+    : generatePqcRatlsCertificate({ makeDeclaration: (h) => identity.createDeclaration(h) });
   const certPath = path.join(os.tmpdir(), `pqc-gate-${which}-${port}.pem`);
   fs.writeFileSync(certPath, certPem);
   const mgr = new SyncManager({
@@ -105,6 +109,7 @@ test('PQC gate: both nodes register when the registry has their active entries',
   const a = await makeNode({ which: 'A', port: 3391, peerUrls: [], registry, identity: idA });
   const b = await makeNode({ which: 'B', port: 3392, peerUrls: ['wss://127.0.0.1:3391'], registry, identity: idB });
   try {
+    assert.ok(a._ownEmbeddedDeclaration && b._ownEmbeddedDeclaration, 'both certs carry embedded declarations');
     await a.start();
     await b.start();
     const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
@@ -236,37 +241,27 @@ test('TLS layer: the sync handshake negotiates the hybrid PQ group X25519MLKEM76
   }
 });
 
-test('PQC gate: an ECC-only TLS peer is refused — no downgrade of the key exchange', async () => {
-  const { createHash, X509Certificate } = await import('node:crypto');
+test('PQC gate: a declaration sent as a message does not authenticate — the proof must be embedded in the certificate', async () => {
   const { WebSocket } = require_fn('../sgx-enclave/node_modules/ws');
   const { generateKemKeyPair } = await import('../sgx-enclave/src/modules/key-management/ecdh.js');
-  let supported = true;
-  try { createSecureContextProbe(); } catch { supported = false; }
-  function createSecureContextProbe() {
-    const { createSecureContext } = require_fn('node:tls');
-    createSecureContext({ ecdhCurve: 'X25519MLKEM768' });
-  }
-  if (!supported) return; // 旧运行时无混合组可拒，不在此断言
-
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
   const a = await makeNode({ which: 'A', port: 3407, peerUrls: [], registry, identity: idA });
-  // 冒充对端：证书齐全、声明真实有效（身份 B 已登记），但 TLS 只肯 X25519
+  // 冒充对端：ECDSA 证书（无内嵌声明），连接后以消息发来一份真实
+  // 有效的声明（身份 B 已登记）——RA-TLS 里没有声明消息这回事，
+  // 证明不在证书里就不算数
   const { certPem, keyPem } = await generateRaTlsCertificate({
     produceQuote: async () => null,
     subjectCommonName: 'SGX RA-TLS',
     validityDays: 365,
   });
-  const spki = new X509Certificate(certPem).publicKey.export({ type: 'spki', format: 'der' });
-  const certHash = createHash('sha256').update(spki).digest('hex');
   const kem = generateKemKeyPair();
-  const bound = createHash('sha256').update(`${certHash}:${kem.kemPublicKey}`, 'utf8').digest('hex');
-  const declaration = idB.createDeclaration(bound);
+  const declaration = idB.createDeclaration('00'.repeat(32));
 
   let closed = false;
   const ws = new WebSocket('wss://127.0.0.1:3407', {
-    cert: certPem, key: keyPem, rejectUnauthorized: false, ecdhCurve: 'X25519',
+    cert: certPem, key: keyPem, rejectUnauthorized: false,
   });
   ws.on('open', () => {
     ws.send(JSON.stringify({ type: 'pqc-attestation', declaration, kemPublicKey: kem.kemPublicKey }));
@@ -276,67 +271,11 @@ test('PQC gate: an ECC-only TLS peer is refused — no downgrade of the key exch
   try {
     await a.start();
     await sleep(3500);
-    assert.equal(a._peerWsMap.size, 0); // 未注册：要么握手层无共同组直接失败，要么门内查到非混合组拒绝
-    assert.ok(closed, 'ECC-only connection did not survive');
+    assert.equal(a._peerWsMap.size, 0);
+    assert.ok(closed, 'connection from a cert without an embedded declaration did not survive');
   } finally {
     try { ws.close(); } catch {}
     a.stop();
-  }
-});
-
-// ---------- 证书内嵌模式（PQC 证书） ----------
-
-async function makePqcCertNode({ which, port, peerUrls, registry, identity }) {
-  const { certPem, keyPem } = generatePqcRatlsCertificate({
-    makeDeclaration: (h) => identity.createDeclaration(h),
-  });
-  const certPath = path.join(os.tmpdir(), `pqc-gate-cert-${which}-${port}.pem`);
-  fs.writeFileSync(certPath, certPem);
-  return new SyncManager({
-    db: createDb(),
-    hlc: new HLC('pqc-gate-cert-' + which, () => ({ value: Date.now(), unit: 'ms' })),
-    peerUrls,
-    listenPort: port,
-    contractClient: registry,
-    pqcIdentity: identity,
-    getMinQuorum: () => 1,
-    raTlsOptions: { certPath, keyPem, allowNonRaTls: false },
-    verifier: null,
-  });
-}
-
-test('PQC gate (cert mode): both nodes with PQC certs register via embedded declarations', async () => {
-  const idA = makeIdentity('A');
-  const idB = makeIdentity('B');
-  const registry = makeRegistryStub({ A: idA, B: idB }, true);
-  const a = await makePqcCertNode({ which: 'A', port: 3411, peerUrls: [], registry, identity: idA });
-  const b = await makePqcCertNode({ which: 'B', port: 3412, peerUrls: ['wss://127.0.0.1:3411'], registry, identity: idB });
-  try {
-    assert.ok(a._ownEmbeddedDeclaration && b._ownEmbeddedDeclaration, 'both certs carry embedded declarations');
-    await a.start();
-    await b.start();
-    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
-    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
-    assert.ok(okA && okB, `both sides registered via cert mode (A=${okA}, B=${okB})`);
-  } finally {
-    a.stop(); b.stop();
-  }
-});
-
-test('PQC gate (cert mode): no registration when the registry has no active entry', async () => {
-  const idA = makeIdentity('A');
-  const idB = makeIdentity('B');
-  const registry = makeRegistryStub({ A: idA, B: idB }, false);
-  const a = await makePqcCertNode({ which: 'A', port: 3413, peerUrls: [], registry, identity: idA });
-  const b = await makePqcCertNode({ which: 'B', port: 3414, peerUrls: ['wss://127.0.0.1:3413'], registry, identity: idB });
-  try {
-    await a.start();
-    await b.start();
-    await sleep(3500);
-    assert.equal(a._peerWsMap.size, 0);
-    assert.equal(b._peerWsMap.size, 0);
-  } finally {
-    a.stop(); b.stop();
   }
 });
 
@@ -344,15 +283,15 @@ test('PQC gate (mixed certs): PQC cert node refuses an ECDSA cert peer — no do
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
-  const a = await makePqcCertNode({ which: 'A', port: 3415, peerUrls: [], registry, identity: idA });
-  const b = await makeNode({ which: 'B', port: 3416, peerUrls: ['wss://127.0.0.1:3415'], registry, identity: idB });
+  const a = await makeNode({ which: 'A', port: 3415, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3416, peerUrls: ['wss://127.0.0.1:3415'], registry, identity: idB, legacyCert: true });
   try {
     assert.ok(a._ownEmbeddedDeclaration, 'A has a PQC cert');
     assert.equal(b._ownEmbeddedDeclaration, null, 'B has an ECDSA cert');
     await a.start();
     await b.start();
-    // B 的身份登记齐全、声明消息也真实有效，但 A 用的是 PQC 证书、
-    // B 的证书里没有内嵌 PQC 声明 → A 直接拒绝，B 也不注册
+    // B 的身份登记齐全，但 B 的证书里没有内嵌 PQC 声明 →
+    // A 直接拒绝，B 也不注册
     await sleep(3500);
     assert.equal(a._peerWsMap.size, 0);
     assert.equal(b._peerWsMap.size, 0);

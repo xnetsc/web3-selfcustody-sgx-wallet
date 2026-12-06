@@ -49,11 +49,6 @@ function certPublicKeyHash(certPemOrDer) {
     return createHash('sha256').update(spki).digest('hex');
 }
 
-/** 声明门绑定哈希：证书公钥哈希与本连接 KEM 公钥一并进声明绑定——声明被搬走、或 KEM 公钥被替换，都对不上 */
-function declarationBoundHash(certPubKeyHashHex, kemPublicKeyHex) {
-    return createHash('sha256').update(`${certPubKeyHashHex}:${kemPublicKeyHex}`, 'utf8').digest('hex');
-}
-
 const ATTESTATION_GATE_TIMEOUT_MS = 15000;
 
 // TLS 1.3 密钥交换只许混合后量子组 X25519MLKEM768（TLS 标准机制，
@@ -165,15 +160,16 @@ export class SyncManager {
             this.raTlsOptions && !this.raTlsOptions.allowNonRaTls);
 
         // PQC 声明门：只要本节点持有 PQC 身份，RA-TLS 连接上的注册前
-        // 身份验证就必走 PQC 声明（见 _tryPeerAttestation），与
-        // allowNonRaTls 无关——有 PQC 时它在 RA-TLS 里不是可选的：
-        // 对端在连接建立后第一时间发来声明（绑定其证书公钥哈希与本
-        // 连接的 ML-KEM 公钥），本端验签并以合约生效登记比对度量与
-        // 公钥；声明验过的同时在门内用 ML-KEM 互换共享秘密（密文由
-        // 身份钥匙签名），派生出本连接的密封会话密钥，注册后的同步
-        // 消息全部密封传输——认证与机密性都走 PQC，不依赖 TLS 标准
-        // 是否支持：证书与 TLS 握手只作传输通道与声明绑定对象，不再
-        // 验其中的 Quote；没有 PQC 身份时才走原 Quote 验证。
+        // 身份验证就必走 PQC 声明，与 allowNonRaTls 无关——有 PQC 时
+        // 它在 RA-TLS 里不是可选的：声明只内嵌在证书里（原 Quote 的
+        // 扩展位），RA-TLS 里没有以消息发声明这回事；握手后验对端证
+        // 书内嵌的声明（验签 + 合约生效登记比对度量与公钥），对端证
+        // 书里没有内嵌 PQC 声明即拒绝。声明验过的同时在门内用
+        // ML-KEM 互换共享秘密（密文由身份钥匙签名），派生出本连接的
+        // 密封会话密钥，注册后的同步消息全部密封传输——认证与机密
+        // 性都走 PQC，不依赖 TLS 标准是否支持：证书与 TLS 握手只作
+        // 传输通道与声明绑定对象，不再验其中的 Quote；没有 PQC 身
+        // 份时才走原 Quote 验证。
         // 门武装不起来（缺合约客户端查不了登记、证书公钥哈希算不出）
         // 时不回落到 Quote 验证，门直接拒绝一切注册（fail-closed，见
         // _makeAttestationGate 对 _pqcGateBroken 的处理）。
@@ -194,12 +190,10 @@ export class SyncManager {
                 this._pqcGateBroken = true;
             }
         }
-        // 本端证书里嵌着声明（PQC 证书）时，门走证书内嵌模式：声明随
-        // 证书在握手里就到了对端，不再随消息发。逐连接在
-        // _beginGateExchange 里按双方证书内嵌内容的类型判定：对端内
-        // 嵌的是 PQC 声明才走内嵌模式；本端已用 PQC 证书而对端证书
-        // 内嵌的不是 PQC 声明（是 Quote 或没有）时直接拒绝——本机用
-        // 了 PQC，被认证的对方不给 PQC 就失败，不降级。
+        // 本端证书内嵌的声明（PQC 证书才有）：对端的门从证书本身读
+        // 它，本字段只作本端自查。逐连接的判定在 _beginGateExchange：
+        // 只看对端证书内嵌内容的类型——是 PQC 声明才验，不是（Quote
+        // 或没有）直接拒绝，本机有 PQC、对方不给 PQC 就失败。
         this._ownEmbeddedDeclaration = this._cert ? extractEmbeddedDeclaration(this._cert) : null;
 
         // ===== 创建 SyncEngine（核心算法引擎）=====
@@ -590,8 +584,9 @@ export class SyncManager {
                 this._httpsServer = https.createServer(httpsOptions);
                 this._httpsServer.on('secureConnection', (tlsSocket) => {
                     if (this._pqcGateEnabled) {
-                        // PQC 声明门：注册等对端声明验过（wss 层收到声明后
-                        // settle）；失败/超时随套接字销毁，缓冲消息一并丢弃
+                        // PQC 声明门：注册等对端证书内嵌声明验过且门内
+                        // 会话建立（gate settle）；失败/超时随套接字销毁，
+                        // 缓冲消息一并丢弃
                         const gate = this._makeAttestationGate();
                         tlsSocket._pqcGate = gate;
                         tlsSocket._ratlsVerifyPromise = gate.promise;
@@ -681,7 +676,6 @@ export class SyncManager {
                         // 未注册：声明/KEM 消息喂给门，其余只缓冲不处理（上限防未验证对端灌满内存）
                         if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) {
                             const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
-                            if (this._tryPeerAttestation(data.toString(), req.socket._pqcGate, req.socket, sendFn)) return;
                             if (this._tryPeerKemPub(data.toString(), req.socket._pqcGate)) return;
                             if (this._tryPeerKem(data.toString(), req.socket._pqcGate)) return;
                         }
@@ -733,14 +727,14 @@ export class SyncManager {
     _makeAttestationGate() {
         let resolve, reject;
         const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-        const gate = { promise, resolve, reject, claimed: false, kemClaimed: false, session: null };
+        const gate = { promise, resolve, reject, kemClaimed: false, session: null };
         if (this._pqcGateBroken) {
             // 门必选但武装不起来：不回落 Quote 验证，直接拒绝注册
             reject(new Error('PQC attestation unavailable on this node'));
             return gate;
         }
-        // 本连接的临时 ML-KEM 钥匙：公钥随声明一起发出（进声明绑定），
-        // 私钥只留在门内，连接结束即弃
+        // 本连接的临时 ML-KEM 钥匙：公钥单独发、由身份钥匙签名绑双方
+        // 证书公钥哈希（见 _tryPeerKemPub），私钥只留在门内，连接结束即弃
         gate.kem = generateKemKeyPair();
         gate.declVerified = false;
         gate.peerDeclaration = null;
@@ -749,9 +743,6 @@ export class SyncManager {
         gate.ownOutSecretHex = null;
         gate.peerInSecretHex = null;
         gate.pendingKem = null;
-        // 证书内嵌模式（双方证书都嵌了声明时成立）：声明不走消息，
-        // KEM 公钥单独发、由身份钥匙签名（见 _tryPeerKemPub）
-        gate.certMode = false;
         gate.kemPubClaimed = false;
         gate.pendingKemPub = null;
         gate.sendFn = null;
@@ -771,28 +762,13 @@ export class SyncManager {
         return gate;
     }
 
-    /** 本端声明：绑定本端证书公钥哈希与本连接的 KEM 公钥——声明与这条连接、这把 KEM 钥匙同属一个实例 */
-    _ownDeclaration(gate) {
-        return this.pqcIdentity.createDeclaration(declarationBoundHash(this._ownCertPubKeyHash, gate.kem.kemPublicKey));
-    }
-
-    _sendOwnAttestation(ws, gate) {
-        try {
-            ws.send(JSON.stringify({ type: 'pqc-attestation', declaration: this._ownDeclaration(gate), kemPublicKey: gate.kem.kemPublicKey }));
-        } catch (err) {
-            console.error('[SyncManager] Failed to send PQC attestation:', err.message);
-        }
-    }
-
     /**
-     * 门的开场：连接一建立就调用。按对端证书内嵌内容的类型分流：
-     * 内嵌的是 PQC 声明、且本端证书同样内嵌时走证书内嵌模式——声
-     * 明已经在握手里随证书到达，直接验，本端只发 KEM 公钥（身份钥
-     * 匙签名）。本端已用 PQC 证书、而对端内嵌的不是 PQC 声明（是
-     * Quote 或没有）时直接拒绝：本机用了 PQC，对方不给 PQC 就认
-     * 证失败，连声明消息都不等、不回落消息模式。双方都没有 PQC
-     * 证书时（旧运行时）才走消息模式，按原流程发声明消息。判定只
-     * 看双方证书内容，两端看到的是同一对证书，结论必然一致。
+     * 门的开场：连接一建立就调用。认证类型只有两种——远程证明与
+     * PQC 声明——按对端证书内嵌内容的类型分流：内嵌的是 PQC 声
+     * 明就验它（声明只内嵌在证书里，RA-TLS 没有以消息发声明这回
+     * 事）；内嵌的不是 PQC 声明（是 Quote 或没有）直接拒绝——本
+     * 机有 PQC，被认证的对方不给 PQC 就认证失败。验过后本端发
+     * KEM 公钥（身份钥匙签名）进密钥协商。
      */
     _beginGateExchange(ws, gate, tlsSocket) {
         const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
@@ -801,30 +777,27 @@ export class SyncManager {
             const peerCert = tlsSocket && typeof tlsSocket.getPeerCertificate === 'function'
                 ? tlsSocket.getPeerCertificate(true) : null;
             const peerEmbedded = peerCert && peerCert.raw ? extractEmbeddedDeclaration(peerCert.raw) : null;
-            if (this._ownEmbeddedDeclaration && peerEmbedded) {
-                gate.certMode = true;
-                gate.peerCertPubKeyHash = certPublicKeyHash(peerCert.raw);
-                this._verifyEmbeddedDeclaration(gate, peerEmbedded, tlsSocket);
-                this._sendKemPublicKey(gate);
-                return;
-            }
-            if (this._ownEmbeddedDeclaration && !peerEmbedded) {
-                console.error('[SyncManager] Peer certificate carries no PQC declaration while this node uses a PQC certificate: rejecting');
+            if (!peerEmbedded) {
+                console.error('[SyncManager] Peer certificate carries no PQC declaration: rejecting');
                 gate.reject(new Error('peer certificate does not carry a PQC declaration'));
                 return;
             }
+            gate.peerCertPubKeyHash = certPublicKeyHash(peerCert.raw);
+            this._verifyEmbeddedDeclaration(gate, peerEmbedded, tlsSocket);
+            this._sendKemPublicKey(gate);
         } catch (err) {
             gate.reject(err);
-            return;
         }
-        this._sendOwnAttestation(ws, gate);
     }
 
     /**
-     * 验对端证书里嵌的声明：与消息模式同一套核对（签名、合约生效
-     * 登记逐字比对），区别只在绑定哈希——内嵌声明绑的是证书公钥哈
-     * 希本身（与原 Quote 以 REPORTDATA 绑证书公钥同位），不含 KEM
-     * 公钥；KEM 公钥的连接级绑定由它自己的身份签名负责。
+     * 验对端证书里嵌的声明：签名有效、绑定哈希等于对端证书公钥哈
+     * 希本身（与原 Quote 以 REPORTDATA 绑证书公钥同位）、度量与公
+     * 钥与合约生效登记逐字一致。合约读不到按拒绝处理。内嵌声明绑
+     * 不住每连接现生成的 KEM 公钥，KEM 公钥的连接级绑定由它自己
+     * 的身份签名负责（见 _tryPeerKemPub）。认证只认这道门，不看
+     * TLS 协商出了什么组——TLS 的密钥交换是认证通过后才完成的协
+     * 商层，不构成认证条件；协商组仅在客户端侧能读到时记一行备查。
      */
     async _verifyEmbeddedDeclaration(gate, embedded, tlsSocket) {
         try {
@@ -852,7 +825,7 @@ export class SyncManager {
         }
     }
 
-    /** 证书内嵌模式下发本端 KEM 公钥：身份钥匙签名绑双方证书公钥哈希 */
+    /** 发本端 KEM 公钥：身份钥匙签名绑双方证书公钥哈希 */
     _sendKemPublicKey(gate) {
         try {
             const signature = this.pqcIdentity.signKemPublicKey({
@@ -867,15 +840,14 @@ export class SyncManager {
     }
 
     /**
-     * 试处理一条对端 KEM 公钥消息（仅证书内嵌模式）：签名以对端声
-     * 明里的身份公钥验，覆盖 KEM 公钥与双方证书公钥哈希。声明还没
-     * 验完时先暂存。验过后回送本端 KEM 密文（与消息模式共用）。
+     * 试处理一条对端 KEM 公钥消息：签名以对端声明里的身份公钥验，
+     * 覆盖 KEM 公钥与双方证书公钥哈希。声明还没验完时先暂存。验
+     * 过后回送本端 KEM 密文。
      */
     _tryPeerKemPub(msgStr, gate) {
         let msg;
         try { msg = JSON.parse(msgStr); } catch { return false; }
         if (!msg || msg.type !== 'pqc-kem-pub' || typeof msg.kemPublicKey !== 'string' || typeof msg.signature !== 'string') return false;
-        if (!gate.certMode) return false; // 消息模式不收这个：声明消息里已带 KEM 公钥
         if (gate.kemPubClaimed) return true; // 只认第一份
         gate.kemPubClaimed = true;
         if (!gate.peerDeclaration) {
@@ -955,56 +927,6 @@ export class SyncManager {
         } catch (err) {
             gate.reject(err);
         }
-    }
-
-    /**
-     * 试处理一条对端声明消息：是声明消息则接管（异步验证，返回 true）；
-     * 不是则返回 false，交回原消息路径。验证内容：签名有效、绑定哈希
-     * 等于「对端证书公钥哈希 + 消息自带的 KEM 公钥」（防声明被搬到别
-     * 的连接上重放、防 KEM 公钥被替换）、度量与公钥与合约生效登记逐
-     * 字一致。合约读不到按拒绝处理。验过后回送本端 KEM 密文并尝试
-     * settle（还要等对端 KEM 密文到齐，见 _tryPeerKem）。
-     */
-    _tryPeerAttestation(msgStr, gate, tlsSocket, sendFn) {
-        let msg;
-        try { msg = JSON.parse(msgStr); } catch { return false; }
-        if (!msg || msg.type !== 'pqc-attestation' || !msg.declaration || typeof msg.kemPublicKey !== 'string') return false;
-        if (gate.certMode) return true; // 证书内嵌模式不收声明消息：声明在对端证书里，已验
-        if (gate.claimed) return true; // 只认第一份声明
-        gate.claimed = true;
-        (async () => {
-            try {
-                const peerCert = tlsSocket.getPeerCertificate(true);
-                if (!peerCert || !peerCert.raw) throw new Error('peer certificate unavailable');
-                const peerCertHash = certPublicKeyHash(peerCert.raw);
-                const expectedBoundHash = declarationBoundHash(peerCertHash, msg.kemPublicKey);
-                const ok = await verifyDeclarationWithRegistry(msg.declaration, this._contractClient, expectedBoundHash);
-                if (!ok) throw new Error('declaration does not verify against the contract registry');
-                // 认证只认声明门本身（替代原 Quote 验证），不看 TLS 层
-                // 协商出了什么组：TLS 的密钥交换是验证通过之后才完成的
-                // 密钥协商层（且实际密钥协商在门内 ML-KEM 会话层完成），
-                // 不构成认证条件。这里只记一笔协商组备查（仅客户端侧
-                // 套接字能读到，服务端侧该接口返回 null）。
-                const keyInfo = typeof tlsSocket.getEphemeralKeyInfo === 'function' ? tlsSocket.getEphemeralKeyInfo() : null;
-                if (keyInfo && keyInfo.name) {
-                    console.log('[SyncManager] Peer declaration verified; TLS key exchange group: ' + keyInfo.name);
-                }
-                gate.declVerified = true;
-                gate.peerDeclaration = msg.declaration;
-                gate.peerKemPublicKey = msg.kemPublicKey;
-                gate.peerCertPubKeyHash = peerCertHash;
-                this._sendKemCiphertext(gate, sendFn);
-                if (gate.pendingKem) {
-                    const pending = gate.pendingKem;
-                    gate.pendingKem = null;
-                    this._processPeerKem(pending, gate);
-                }
-                gate.trySettle(this);
-            } catch (err) {
-                gate.reject(err);
-            }
-        })();
-        return true;
     }
 
     // ========== 同步消息密封（PQC 会话层） ==========
@@ -1119,7 +1041,6 @@ export class SyncManager {
                     // 未完成注册：声明/KEM 消息喂给门，其余只缓冲
                     if (this._pqcGateEnabled && ws._pqcGate && ws._socket) {
                         const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
-                        if (this._tryPeerAttestation(data.toString(), ws._pqcGate, ws._socket, sendFn)) return;
                         if (this._tryPeerKemPub(data.toString(), ws._pqcGate)) return;
                         if (this._tryPeerKem(data.toString(), ws._pqcGate)) return;
                     }

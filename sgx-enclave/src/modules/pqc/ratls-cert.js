@@ -12,8 +12,8 @@
  *
  * ML-DSA 证书要求 TLS 栈认识 ML-DSA（OpenSSL 3.5+ / Node 24+）；
  * isPqcRatlsSupported() 做一次真实生成+加载探测，不支持的运行时
- * 返回 false，调用方回落原 ECDSA 证书 + 声明随消息发的门（见
- * sync-manager 的声明门）。
+ * 返回 false，调用方保留原 ECDSA 证书——那种节点拿不出内嵌 PQC
+ * 声明，过不了任何 PQC 对端的声明门（见 sync-manager 的声明门）。
  */
 
 import { generateKeyPairSync, sign, createHash, X509Certificate } from 'node:crypto';

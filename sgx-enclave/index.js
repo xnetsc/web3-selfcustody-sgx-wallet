@@ -268,8 +268,9 @@ async function main() {
   // PQC 证书：运行时 TLS 栈支持 ML-DSA 证书时，把启动器生成的 ECDSA
   // 证书换成 ML-DSA-65 证书——声明由身份钥匙现签、绑这张证书的公钥
   // 哈希，嵌进证书里原 Quote 所在的扩展位；证书文件仍写回同一路径，
-  // 私钥换成内存中的 ML-DSA 钥匙。运行时不支持时保留启动器证书，
-  // 声明门回落声明随消息发的模式（见 SyncManager 声明门）。
+  // 私钥换成内存中的 ML-DSA 钥匙。运行时不支持时保留启动器证书——
+  // 那种节点拿不出内嵌 PQC 声明，过不了任何 PQC 对端的声明门（见
+  // SyncManager 声明门），只能等运行时升级。
   if (ratlsCertPath && isPqcRatlsSupported()) {
     try {
       const pqcCert = generatePqcRatlsCertificate({
