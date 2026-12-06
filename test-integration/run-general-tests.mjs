@@ -91,8 +91,8 @@ const WALLET_TRUST_CONTRACT_ABI = [
   'function getRuntimeParams() external view returns (string)',
   'function getPublicInfo() external view returns (string, string, tuple(bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, string description)[])',
   // 平台白名单
-  'function addPlatformPublicKey(bytes _pqcPublicKey) external',
-  'function removePlatformPublicKey(bytes _pqcPublicKey) external',
+  'function addPlatformPublicKeyHash(bytes32 keyHash) external',
+  'function removePlatformPublicKeyHash(bytes32 keyHash) external',
   'function isPlatformWhitelisted(bytes32 _publicKeyHash) external view returns (bool)',
   'function getPlatformWhitelist() external view returns (bytes32[])',
   // Enclave 白名单
@@ -2578,37 +2578,37 @@ async function testContractStandalone() {
   const testPlatformKeyPair = ml_dsa65.keygen();
   const testPlatformPubKey = '0x' + Buffer.from(testPlatformKeyPair.publicKey).toString('hex');
   const testPlatformHash = ethers.keccak256(testPlatformKeyPair.publicKey).toLowerCase();
-  const txAdd = await contract.addPlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
+  const txAdd = await contract.addPlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey), { nonce: getOwnerNonce() });
   await txAdd.wait();
   const isWhitelisted = await contract.isPlatformWhitelisted(testPlatformHash);
-  assert(isWhitelisted === true, 'contract: addPlatformPublicKey + isPlatformWhitelisted');
+  assert(isWhitelisted === true, 'contract: addPlatformPublicKeyHash + isPlatformWhitelisted');
 
   const whitelist = await contract.getPlatformWhitelist();
   assert(whitelist.some(a => a.toLowerCase() === testPlatformHash), 'contract: getPlatformWhitelist contains added public key hash');
 
-  const txRemove = await contract.removePlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
+  const txRemove = await contract.removePlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey), { nonce: getOwnerNonce() });
   await txRemove.wait();
   const isWhitelistedAfter = await contract.isPlatformWhitelisted(testPlatformHash);
   assert(isWhitelistedAfter === false, 'contract: removePlatformPublicKey');
 
   // 重复添加应该 revert
-  const txAdd2 = await contract.addPlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
+  const txAdd2 = await contract.addPlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey), { nonce: getOwnerNonce() });
   await txAdd2.wait();
   try {
-    await contract.addPlatformPublicKey(testPlatformPubKey);
-    assert(false, 'contract: duplicate addPlatformPublicKey should revert');
+    await contract.addPlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey));
+    assert(false, 'contract: duplicate addPlatformPublicKeyHash should revert');
   } catch (err) {
-    assert(err.message.includes('Already whitelisted') || err.message.includes('revert'), 'contract: duplicate addPlatformPublicKey reverts');
+    assert(err.message.includes('Already whitelisted') || err.message.includes('revert'), 'contract: duplicate addPlatformPublicKeyHash reverts');
   }
   // 清理
-  await (await contract.removePlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() })).wait();
+  await (await contract.removePlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey), { nonce: getOwnerNonce() })).wait();
 
   // 非 owner 不能操作白名单
   try {
-    await contractAsAddr1.addPlatformPublicKey(testPlatformPubKey);
-    assert(false, 'contract: non-owner addPlatformPublicKey should revert');
+    await contractAsAddr1.addPlatformPublicKeyHash(ethers.keccak256(testPlatformPubKey));
+    assert(false, 'contract: non-owner addPlatformPublicKeyHash should revert');
   } catch (err) {
-    assert(err.message.includes('OwnableUnauthorizedAccount') || err.message.includes('revert'), 'contract: non-owner addPlatformPublicKey reverts');
+    assert(err.message.includes('OwnableUnauthorizedAccount') || err.message.includes('revert'), 'contract: non-owner addPlatformPublicKeyHash reverts');
   }
 
   // ---- Enclave 白名单 ----
@@ -2783,7 +2783,7 @@ async function testContractTeeCollaboration() {
   const newPlatformKeyPair = ml_dsa65.keygen();
   const newPlatformPubKey = '0x' + Buffer.from(newPlatformKeyPair.publicKey).toString('hex');
   const newPlatformHash = ethers.keccak256(newPlatformKeyPair.publicKey).toLowerCase();
-  const txAddNew = await contract.addPlatformPublicKey(newPlatformPubKey, { nonce: getOwnerNonceTee() });
+  const txAddNew = await contract.addPlatformPublicKeyHash(ethers.keccak256(newPlatformPubKey), { nonce: getOwnerNonceTee() });
   await txAddNew.wait();
   const isNewAddrWhitelisted = await contract.isPlatformWhitelisted(newPlatformHash);
   assert(isNewAddrWhitelisted === true, 'contract+tee: new public key added to contract whitelist');
@@ -2806,7 +2806,7 @@ async function testContractTeeCollaboration() {
   console.log(`  [info] New contract-whitelisted public key accepted by TEE: status=${newAddrRes.status}`);
 
   // 清理：从合约移除新添加的公钥
-  await (await contract.removePlatformPublicKey(newPlatformPubKey, { nonce: getOwnerNonceTee() })).wait();
+  await (await contract.removePlatformPublicKeyHash(ethers.keccak256(newPlatformPubKey), { nonce: getOwnerNonceTee() })).wait();
   console.log(`  [info] New public key removed from contract whitelist`);
 
   // 等待 TEE 缓存刷新（确保移除生效，等待 12 秒）
@@ -4403,8 +4403,8 @@ async function testContractMigrationAndPin() {
     cache: { refreshInterval: 5000 },
   });
   await (await contractB.updateRuntimeParams(baseParams, { nonce: await nextNonce() })).wait();
-  await (await contractB.addPlatformPublicKey(PLATFORM_PUBLIC_KEY, { nonce: await nextNonce() })).wait();
-  await (await contractB.addPlatformPublicKey(PLATFORM3_PUBLIC_KEY, { nonce: await nextNonce() })).wait();
+  await (await contractB.addPlatformPublicKeyHash(PLATFORM_PUBLIC_KEY_HASH, { nonce: await nextNonce() })).wait();
+  await (await contractB.addPlatformPublicKeyHash(ethers.keccak256(PLATFORM3_PUBLIC_KEY), { nonce: await nextNonce() })).wait();
 
   // ---- 迁移前：平台3 不在 A 的白名单 → 被拒 ----
   assert((await platform3ListStatus()) !== 200, 'migration: platform3 rejected before migration (not on A whitelist)');

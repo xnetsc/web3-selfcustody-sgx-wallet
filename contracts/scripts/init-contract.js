@@ -45,9 +45,9 @@ async function main() {
   // 2. 将平台公钥加入白名单（平台身份是 ML-DSA-65 公钥，白名单条目是其 keccak256 哈希）
   const platformPublicKey = process.env.PLATFORM_PUBLIC_KEY;
   if (platformPublicKey) {
-    const tx2 = await contract.addPlatformPublicKey(platformPublicKey);
+    const tx2 = await contract.addPlatformPublicKeyHash(ethers.keccak256(ethers.getBytes(platformPublicKey)));
     await tx2.wait();
-    console.log("Platform public key added, hash:", ethers.keccak256(ethers.getBytes(platformPublicKey)));
+    console.log("Platform public key hash added:", ethers.keccak256(ethers.getBytes(platformPublicKey)));
   } else {
     console.log("PLATFORM_PUBLIC_KEY not set, skipping platform whitelist");
   }

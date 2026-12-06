@@ -223,7 +223,7 @@ await tx1.wait();
 console.log("runtimeParams set (test mode: refreshInterval=5s)");
 
 const platformPublicKey = process.env.PLATFORM_PUBLIC_KEY;
-const tx2 = await contract.addPlatformPublicKey(platformPublicKey, { nonce: nextNonce() });
+const tx2 = await contract.addPlatformPublicKeyHash(ethers.keccak256(ethers.getBytes(platformPublicKey)), { nonce: nextNonce() });
 await tx2.wait();
 console.log("Platform public key added, hash:", ethers.keccak256(ethers.getBytes(platformPublicKey)));
 
@@ -264,7 +264,7 @@ const platformKeyHash = ethers.keccak256(ethers.getBytes(platformPublicKey));
 const isWhitelisted = await contract.isPlatformWhitelisted(platformKeyHash);
 if (!isWhitelisted) {
     const nonce = await provider.getTransactionCount(ownerWallet.address, 'latest');
-    const tx = await contract.addPlatformPublicKey(platformPublicKey, { nonce });
+    const tx = await contract.addPlatformPublicKeyHash(platformKeyHash, { nonce });
     await tx.wait();
     console.log('[setup-contract] 测试平台公钥已加入白名单:', platformKeyHash);
 } else {

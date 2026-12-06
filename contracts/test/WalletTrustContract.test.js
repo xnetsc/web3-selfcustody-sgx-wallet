@@ -135,7 +135,7 @@ describe("WalletTrustContract", function () {
   });
 
   describe("Platform Whitelist", function () {
-    // 平台身份是 ML-DSA-65 公钥（1952 字节），白名单条目是 keccak256(公钥)
+    // 平台身份是 ML-DSA-65 公钥，白名单条目与入参都是 keccak256(公钥)——原文不上链
     const pubKey1 = ethers.hexlify(new Uint8Array(1952).fill(0x11));
     const pubKey2 = ethers.hexlify(new Uint8Array(1952).fill(0x22));
     const pubKey3 = ethers.hexlify(new Uint8Array(1952).fill(0x33));
@@ -144,53 +144,53 @@ describe("WalletTrustContract", function () {
     const hash3 = ethers.keccak256(pubKey3);
 
     it("Owner can add platform public key", async function () {
-      const tx = await contract.addPlatformPublicKey(pubKey1);
+      const tx = await contract.addPlatformPublicKeyHash(hash1);
       await expect(tx).to.emit(contract, "PlatformPublicKeyAdded").withArgs(hash1);
       expect(await contract.isPlatformWhitelisted(hash1)).to.be.true;
     });
 
-    it("Cannot add public key with invalid length", async function () {
+    it("Cannot add the zero hash", async function () {
       await expect(
-        contract.addPlatformPublicKey("0x1234")
-      ).to.be.revertedWith("Invalid public key length");
+        contract.addPlatformPublicKeyHash(ethers.ZeroHash)
+      ).to.be.revertedWith("Empty public key hash");
     });
 
     it("Cannot add duplicate public key", async function () {
-      await contract.addPlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKeyHash(hash1);
       await expect(
-        contract.addPlatformPublicKey(pubKey1)
+        contract.addPlatformPublicKeyHash(hash1)
       ).to.be.revertedWith("Already whitelisted");
     });
 
     it("Owner can remove platform public key", async function () {
-      await contract.addPlatformPublicKey(pubKey1);
-      const tx = await contract.removePlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKeyHash(hash1);
+      const tx = await contract.removePlatformPublicKeyHash(hash1);
       await expect(tx).to.emit(contract, "PlatformPublicKeyRemoved").withArgs(hash1);
       expect(await contract.isPlatformWhitelisted(hash1)).to.be.false;
     });
 
     it("Cannot remove non-existent public key", async function () {
       await expect(
-        contract.removePlatformPublicKey(pubKey1)
+        contract.removePlatformPublicKeyHash(hash1)
       ).to.be.revertedWith("Not whitelisted");
     });
 
     it("Non-owner cannot add platform public key", async function () {
       await expect(
-        contract.connect(addr1).addPlatformPublicKey(pubKey2)
+        contract.connect(addr1).addPlatformPublicKeyHash(hash2)
       ).to.be.revertedWithCustomError(contract, "OwnableUnauthorizedAccount");
     });
 
     it("Non-owner cannot remove platform public key", async function () {
-      await contract.addPlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKeyHash(hash1);
       await expect(
-        contract.connect(addr1).removePlatformPublicKey(pubKey1)
+        contract.connect(addr1).removePlatformPublicKeyHash(hash1)
       ).to.be.revertedWithCustomError(contract, "OwnableUnauthorizedAccount");
     });
 
     it("Can get all whitelisted public key hashes", async function () {
-      await contract.addPlatformPublicKey(pubKey1);
-      await contract.addPlatformPublicKey(pubKey2);
+      await contract.addPlatformPublicKeyHash(hash1);
+      await contract.addPlatformPublicKeyHash(hash2);
       const whitelist = await contract.getPlatformWhitelist();
       expect(whitelist.length).to.equal(2);
       expect(whitelist).to.include(hash1);
@@ -198,10 +198,10 @@ describe("WalletTrustContract", function () {
     });
 
     it("Array updates correctly after middle element removal", async function () {
-      await contract.addPlatformPublicKey(pubKey1);
-      await contract.addPlatformPublicKey(pubKey2);
-      await contract.addPlatformPublicKey(pubKey3);
-      await contract.removePlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKeyHash(hash1);
+      await contract.addPlatformPublicKeyHash(hash2);
+      await contract.addPlatformPublicKeyHash(hash3);
+      await contract.removePlatformPublicKeyHash(hash1);
       const whitelist = await contract.getPlatformWhitelist();
       expect(whitelist.length).to.equal(2);
       expect(await contract.isPlatformWhitelisted(hash1)).to.be.false;

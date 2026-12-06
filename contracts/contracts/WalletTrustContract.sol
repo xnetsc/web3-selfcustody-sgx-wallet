@@ -78,12 +78,15 @@ contract WalletTrustContract is Ownable {
     /// @dev 登记状态：待批准不产生任何信任；只有生效条目可作验证锚；无效为终态，不复活
     enum EnclaveIdentityStatus { Pending, Active, Invalid }
 
-    /// @dev 一条 enclave 身份登记：度量组 + PQC 公钥 + enclave 对整组身份信息的签名
+    /// @dev 一条 enclave 身份登记：度量组 + PQC 公钥哈希。公钥原文与签名
+    ///      不上链——链上只存哈希作绑定，原文由 enclave 的身份信息接口
+    ///      出示，owner 批准前在链下验签核对（见 submitEnclaveIdentities）。
     struct EnclaveIdentityEntry {
         bytes32 mrenclave;
         bytes32 mrsigner;
         uint16 isvprodid;
         uint16 isvsvn;
+        bytes32 pqcPublicKeyHash;
         EnclaveIdentityStatus status;
         address submitter;
         uint64 submittedAt;
@@ -95,20 +98,17 @@ contract WalletTrustContract is Ownable {
         bytes32 mrsigner;
         uint16 isvprodid;
         uint16 isvsvn;
-        bytes identityProof;
+        bytes32 pqcPublicKeyHash;
     }
 
     EnclaveIdentityEntry[] internal _enclaveIdentityEntries;
-    /// @dev 登记 id => 身份证明（公钥 ‖ 签名拼接，与条目分开存：条目只留定长字段）
-    mapping(uint256 => bytes) internal _identityProofs;
-    /// @dev keccak256(pqcPublicKey) => 该公钥最新一条登记的 id（0 表示无）
-    mapping(bytes32 => uint256) internal _identityEntryByPubKeyHash;
+    /// @dev keccak256(pqcPublicKey) => 该公钥当前生效登记的 id（0 表示无）。
+    ///      只在批准时写入、置无效时清除：待批准条目不占此映射，同一公钥
+    ///      可以有多条待批准条目，任一时刻至多一条生效。
+    mapping(bytes32 => uint256) internal _activeIdentityByPubKeyHash;
     uint256 internal _nextIdentityId = 1;
     /// @dev 批量写操作单笔上限（提交侧逐条处理成本随条数线性增长，超限拆多笔）
     uint256 internal constant MAX_IDENTITY_BATCH = 32;
-    /// @dev ML-DSA-65 公钥长度与身份证明总长（公钥 ‖ 签名拼接，字节）
-    uint256 internal constant PQC_PUBLIC_KEY_LENGTH = 1952;
-    uint256 internal constant PQC_IDENTITY_PROOF_LENGTH = 5261;
 
     // ============ 平台白名单 ============
 
@@ -275,13 +275,14 @@ contract WalletTrustContract is Ownable {
 
     /**
      * @dev 提交 enclave 身份登记（任何人可提交，提交本身不产生任何信任）。
-     * 入参是 enclave 出示的整组身份信息：度量组 + 身份证明（PQC 公钥与
-     * enclave 对整组信息的签名拼接）。字段与签名一经落盘不可更改。
-     * EVM 没有 ML-DSA 验签能力，链上不在提交时验签——待批准状态零信任，
-     * owner 批准前须以链下验签核对字段与签名一致、并对代码度量对账；
-     * 未经批准的条目不被任何验证方接受。
-     * 同一公钥已有待批准或生效条目时拒绝重复提交；其最新条目为无效时
-     * 允许重新提交（新条目、新 id）。
+     * 入参只带度量组与 PQC 公钥哈希：公钥原文与 enclave 对整组身份信息
+     * 的签名不上链，owner 批准前从 enclave 的身份信息接口取得原文，在
+     * 链下验签、验其中的 SGX 远程证明、并对代码度量对账，核对条目的
+     * 公钥哈希与度量无误后才批准——EVM 没有 ML-DSA 验签能力，链上无从
+     * 验签，待批准状态零信任，未经批准的条目不被任何验证方接受。
+     * 同一公钥已有生效条目时拒绝提交（先置无效再重提）；待批准条目可
+     * 并存多条，owner 批准其中一条，其余的批准会被拒绝（同一公钥至多
+     * 一条生效）。
      * 逐条独立处理：单条不合格只跳过、在返回值对应下标报 false，其余照常。
      * @return results 与入参等长、逐下标对应的处理结果
      */
@@ -298,13 +299,8 @@ contract WalletTrustContract is Ownable {
 
     function _submitIdentityOne(EnclaveIdentitySubmission calldata sub) internal returns (bool) {
         if (sub.mrenclave == bytes32(0)) return false;
-        if (sub.identityProof.length != PQC_IDENTITY_PROOF_LENGTH) return false;
-        bytes32 pubKeyHash = keccak256(sub.identityProof[:PQC_PUBLIC_KEY_LENGTH]);
-        uint256 existingId = _identityEntryByPubKeyHash[pubKeyHash];
-        if (existingId != 0) {
-            EnclaveIdentityStatus st = _enclaveIdentityEntries[existingId - 1].status;
-            if (st == EnclaveIdentityStatus.Pending || st == EnclaveIdentityStatus.Active) return false;
-        }
+        if (sub.pqcPublicKeyHash == bytes32(0)) return false;
+        if (_activeIdentityByPubKeyHash[sub.pqcPublicKeyHash] != 0) return false;
         uint256 id = _nextIdentityId++;
         _enclaveIdentityEntries.push();
         EnclaveIdentityEntry storage entry = _enclaveIdentityEntries[id - 1];
@@ -312,11 +308,10 @@ contract WalletTrustContract is Ownable {
         entry.mrsigner = sub.mrsigner;
         entry.isvprodid = sub.isvprodid;
         entry.isvsvn = sub.isvsvn;
+        entry.pqcPublicKeyHash = sub.pqcPublicKeyHash;
         entry.submitter = msg.sender;
         entry.submittedAt = uint64(block.timestamp);
-        _identityProofs[id] = sub.identityProof;
-        _identityEntryByPubKeyHash[pubKeyHash] = id;
-        emit EnclaveIdentitySubmitted(id, pubKeyHash);
+        emit EnclaveIdentitySubmitted(id, sub.pqcPublicKeyHash);
         return true;
     }
 
@@ -339,6 +334,7 @@ contract WalletTrustContract is Ownable {
     /**
      * @dev 状态转移的批量骨架：逐条独立处理、按序执行——同一批内重复的
      * id，后一次看到的是已更新的状态，按不合资格报 false。
+     * 批准还要求该公钥当前没有其它生效条目（同一公钥至多一条生效）。
      * 已生效条目置无效即吊销该实例身份：各验证方下一次查合约起不再
      * 接受其声明。
      */
@@ -351,11 +347,16 @@ contract WalletTrustContract is Ownable {
             EnclaveIdentityEntry storage entry = _enclaveIdentityEntries[id - 1];
             if (approve) {
                 if (entry.status != EnclaveIdentityStatus.Pending) continue;
+                if (_activeIdentityByPubKeyHash[entry.pqcPublicKeyHash] != 0) continue;
                 entry.status = EnclaveIdentityStatus.Active;
+                _activeIdentityByPubKeyHash[entry.pqcPublicKeyHash] = id;
                 emit EnclaveIdentityApproved(id);
             } else {
                 if (entry.status == EnclaveIdentityStatus.Invalid) continue;
                 entry.status = EnclaveIdentityStatus.Invalid;
+                if (_activeIdentityByPubKeyHash[entry.pqcPublicKeyHash] == id) {
+                    delete _activeIdentityByPubKeyHash[entry.pqcPublicKeyHash];
+                }
                 emit EnclaveIdentityInvalidated(id);
             }
             results[i] = true;
@@ -377,7 +378,7 @@ contract WalletTrustContract is Ownable {
         return _enclaveIdentityEntries[id - 1];
     }
 
-    /// @dev 按 id 读一条登记的标量字段（身份证明体量大，分开读）
+    /// @dev 按 id 读一条登记的全部字段
     function getEnclaveIdentityEntry(uint256 id)
         external
         view
@@ -387,28 +388,22 @@ contract WalletTrustContract is Ownable {
             bytes32 mrsigner,
             uint16 isvprodid,
             uint16 isvsvn,
+            bytes32 pqcPublicKeyHash,
             EnclaveIdentityStatus status,
             address submitter,
             uint64 submittedAt
         )
     {
         EnclaveIdentityEntry storage e = _identityEntry(id);
-        return (id, e.mrenclave, e.mrsigner, e.isvprodid, e.isvsvn, e.status, e.submitter, e.submittedAt);
-    }
-
-    /// @dev 按 id 读一条登记的身份证明（公钥 ‖ 签名拼接；owner 批准前链下验签用）
-    function getEnclaveIdentityProof(uint256 id) external view returns (bytes memory) {
-        _identityEntry(id);
-        return _identityProofs[id];
+        return (id, e.mrenclave, e.mrsigner, e.isvprodid, e.isvsvn, e.pqcPublicKeyHash, e.status, e.submitter, e.submittedAt);
     }
 
     /**
-     * @dev 按 PQC 公钥查当前生效登记的标量字段：该公钥的最新条目不是
-     * 生效状态时 entryId 为 0、status 为 Invalid。验证方以此为锚：条目
-     * 生效、且声明中的度量与条目逐字相等、声明签名验过，才接受一份
-     * PQC 声明。
+     * @dev 按 PQC 公钥哈希查当前生效登记：没有生效登记时 entryId 为 0、
+     * status 为 Invalid。验证方以此为锚：条目生效、且声明中的度量与
+     * 条目逐字相等、声明签名验过，才接受一份 PQC 声明。
      */
-    function getActiveEnclaveIdentityByPubKey(bytes calldata pqcPublicKey)
+    function getActiveEnclaveIdentityByPubKeyHash(bytes32 pqcPublicKeyHash)
         external
         view
         returns (
@@ -420,7 +415,7 @@ contract WalletTrustContract is Ownable {
             EnclaveIdentityStatus status
         )
     {
-        uint256 id = _identityEntryByPubKeyHash[keccak256(pqcPublicKey)];
+        uint256 id = _activeIdentityByPubKeyHash[pqcPublicKeyHash];
         if (id == 0) return _noActiveIdentity();
         EnclaveIdentityEntry storage e = _enclaveIdentityEntries[id - 1];
         if (e.status != EnclaveIdentityStatus.Active) return _noActiveIdentity();
@@ -429,11 +424,10 @@ contract WalletTrustContract is Ownable {
 
     // ============ 平台白名单管理（Owner 权限） ============
 
-    /// @dev 添加平台公钥到白名单：入参是 ML-DSA-65 公钥原文，白名单以其
-    ///      keccak256 哈希为条目（SGX 验签后按同一哈希查白名单）
-    function addPlatformPublicKey(bytes calldata _pqcPublicKey) external onlyOwner {
-        require(_pqcPublicKey.length == PQC_PUBLIC_KEY_LENGTH, "Invalid public key length");
-        bytes32 keyHash = keccak256(_pqcPublicKey);
+    /// @dev 添加平台公钥哈希到白名单：入参是平台 ML-DSA-65 公钥的
+    ///      keccak256 哈希（公钥原文不上链，SGX 验签后按同一哈希查白名单）
+    function addPlatformPublicKeyHash(bytes32 keyHash) external onlyOwner {
+        require(keyHash != bytes32(0), "Empty public key hash");
         require(!platformWhitelist[keyHash], "Already whitelisted");
 
         platformWhitelist[keyHash] = true;
@@ -443,9 +437,8 @@ contract WalletTrustContract is Ownable {
         emit PlatformPublicKeyAdded(keyHash);
     }
 
-    /// @dev 从白名单移除平台公钥（入参同为公钥原文）
-    function removePlatformPublicKey(bytes calldata _pqcPublicKey) external onlyOwner {
-        bytes32 keyHash = keccak256(_pqcPublicKey);
+    /// @dev 从白名单移除平台公钥哈希（入参同为公钥哈希）
+    function removePlatformPublicKeyHash(bytes32 keyHash) external onlyOwner {
         require(platformWhitelist[keyHash], "Not whitelisted");
 
         platformWhitelist[keyHash] = false;
