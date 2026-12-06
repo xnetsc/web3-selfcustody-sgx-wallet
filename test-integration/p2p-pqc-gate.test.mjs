@@ -340,7 +340,7 @@ test('PQC gate (cert mode): no registration when the registry has no active entr
   }
 });
 
-test('PQC gate (mixed certs): PQC cert node and ECDSA cert node fall back to message mode and register', async () => {
+test('PQC gate (mixed certs): PQC cert node refuses an ECDSA cert peer — no downgrade', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
@@ -351,9 +351,11 @@ test('PQC gate (mixed certs): PQC cert node and ECDSA cert node fall back to mes
     assert.equal(b._ownEmbeddedDeclaration, null, 'B has an ECDSA cert');
     await a.start();
     await b.start();
-    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
-    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
-    assert.ok(okA && okB, `mixed pair registered via message mode (A=${okA}, B=${okB})`);
+    // B 的身份登记齐全、声明消息也真实有效，但 A 用的是 PQC 证书、
+    // B 的证书里没有内嵌 PQC 声明 → A 直接拒绝，B 也不注册
+    await sleep(3500);
+    assert.equal(a._peerWsMap.size, 0);
+    assert.equal(b._peerWsMap.size, 0);
   } finally {
     a.stop(); b.stop();
   }

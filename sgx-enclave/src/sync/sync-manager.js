@@ -195,8 +195,11 @@ export class SyncManager {
             }
         }
         // 本端证书里嵌着声明（PQC 证书）时，门走证书内嵌模式：声明随
-        // 证书在握手里就到了对端，不再随消息发。对端证书同样内嵌才
-        // 成立，逐连接在 _beginGateExchange 里判定。
+        // 证书在握手里就到了对端，不再随消息发。逐连接在
+        // _beginGateExchange 里按双方证书内嵌内容的类型判定：对端内
+        // 嵌的是 PQC 声明才走内嵌模式；本端已用 PQC 证书而对端证书
+        // 内嵌的不是 PQC 声明（是 Quote 或没有）时直接拒绝——本机用
+        // 了 PQC，被认证的对方不给 PQC 就失败，不降级。
         this._ownEmbeddedDeclaration = this._cert ? extractEmbeddedDeclaration(this._cert) : null;
 
         // ===== 创建 SyncEngine（核心算法引擎）=====
@@ -782,11 +785,14 @@ export class SyncManager {
     }
 
     /**
-     * 门的开场：连接一建立就调用。双方证书都嵌了声明（PQC 证书）时
-     * 走证书内嵌模式——声明已经在握手里随证书到达，直接验对端证书
-     * 里那份，本端只发 KEM 公钥（身份钥匙签名）；否则回落消息模式，
-     * 按原流程发声明消息。两种模式的判定只看双方证书内容，两端看
-     * 到的是同一对证书，结论必然一致。
+     * 门的开场：连接一建立就调用。按对端证书内嵌内容的类型分流：
+     * 内嵌的是 PQC 声明、且本端证书同样内嵌时走证书内嵌模式——声
+     * 明已经在握手里随证书到达，直接验，本端只发 KEM 公钥（身份钥
+     * 匙签名）。本端已用 PQC 证书、而对端内嵌的不是 PQC 声明（是
+     * Quote 或没有）时直接拒绝：本机用了 PQC，对方不给 PQC 就认
+     * 证失败，连声明消息都不等、不回落消息模式。双方都没有 PQC
+     * 证书时（旧运行时）才走消息模式，按原流程发声明消息。判定只
+     * 看双方证书内容，两端看到的是同一对证书，结论必然一致。
      */
     _beginGateExchange(ws, gate, tlsSocket) {
         const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
@@ -800,6 +806,11 @@ export class SyncManager {
                 gate.peerCertPubKeyHash = certPublicKeyHash(peerCert.raw);
                 this._verifyEmbeddedDeclaration(gate, peerEmbedded, tlsSocket);
                 this._sendKemPublicKey(gate);
+                return;
+            }
+            if (this._ownEmbeddedDeclaration && !peerEmbedded) {
+                console.error('[SyncManager] Peer certificate carries no PQC declaration while this node uses a PQC certificate: rejecting');
+                gate.reject(new Error('peer certificate does not carry a PQC declaration'));
                 return;
             }
         } catch (err) {
