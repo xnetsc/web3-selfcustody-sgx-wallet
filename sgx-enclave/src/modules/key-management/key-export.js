@@ -46,7 +46,7 @@
  */
 
 import crypto from 'crypto';
-import { generateECDHKeyPair, deriveSharedSecret, encrypt } from './ecdh.js';
+import { generateECDHKeyPair, deriveSharedSecret, deriveHybridSharedSecret, encapsulateHybrid, encrypt } from './ecdh.js';
 import { generateAESKey, encryptAESKeyWithRSA, validateAndDetectRSAPublicKey } from './rsa.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow, getMonotonicSqliteAfter } from '../../utils/monotonic-clock.js';
@@ -161,6 +161,8 @@ export class KeyExporter {
     if (!isRSAMode && !keyExchangeParams.peerPublicKey) {
       throw new Error('Either peerPublicKey (ECDH) or rsaPublicKey (RSA) is required');
     }
+    // 客户端同时给出 ML-KEM 公钥时走混合模式（ECDH + ML-KEM 合并派生）
+    const isHybridMode = !isRSAMode && !!keyExchangeParams.peerKemPublicKey;
 
     // 预先做纯内存校验（不涉及 DB）
     let rsaResult, keyType;
@@ -171,7 +173,7 @@ export class KeyExporter {
       }
       keyType = rsaResult.keyType;
     } else {
-      keyType = 'ecdh';
+      keyType = isHybridMode ? 'hybrid' : 'ecdh';
     }
 
     // 账本导出护栏：密钥释放之前实时核对（公布集成员/专属充值地址拒绝导出）
@@ -194,7 +196,7 @@ export class KeyExporter {
 
         // 查询该 walletId 下的所有行
         const walletRows = conn.query(
-          'SELECT user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path FROM wallets WHERE user_id = ? AND wallet_id = ?',
+          'SELECT user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key FROM wallets WHERE user_id = ? AND wallet_id = ?',
           [userId, walletId]
         );
         if (walletRows.length === 0) {
@@ -256,6 +258,22 @@ export class KeyExporter {
 
         console.log(`[KeyExporter] initiateExport: success (RSA), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
         return { sessionId, keyType, encryptedWalletData, encryptedAESKey };
+      } else if (isHybridMode) {
+        // 混合加密：ECDH 临时钥匙 + 向客户端 ML-KEM 公钥封装，两份秘密合并派生
+        const keyPair = generateECDHKeyPair();
+        const { kemCiphertext, kemSharedSecret } = encapsulateHybrid(keyExchangeParams.peerKemPublicKey);
+        const sharedKey = deriveHybridSharedSecret(keyPair.privateKey, keyExchangeParams.peerPublicKey, kemSharedSecret);
+        const encryptedWalletData = encrypt(sharedKey, walletDataJson);
+
+        // 写入导出会话（同一事务内）
+        conn.query(
+          `INSERT INTO export_sessions (session_id, user_id, export_info, key_type, created_at, expires_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [sessionId, userId, exportInfoJson, keyType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(ttl), ts]
+        );
+
+        console.log(`[KeyExporter] initiateExport: success (hybrid), sessionId=${sessionId}, keyType=${keyType}, ttl=${ttl}s, totalKeyCount=${totalKeyCount}`);
+        return { sessionId, keyType, enclavePublicKey: keyPair.publicKey, kemCiphertext, encryptedWalletData };
       } else {
         // ECDH 加密
         const keyPair = generateECDHKeyPair();
@@ -398,6 +416,8 @@ export class KeyExporter {
         address: row.address,
         privateKey: row.private_key,
         derivationPath: row.derivation_path || null,
+        pqcPublicKey: row.pqc_public_key || null,
+        pqcPrivateKey: row.pqc_private_key || null,
       });
     }
     return {
@@ -424,6 +444,8 @@ export class KeyExporter {
           address: k.address,
           privateKey: k.privateKey,
           derivationPath: k.derivationPath || null,
+          pqcPublicKey: k.pqcPublicKey || null,
+          pqcPrivateKey: k.pqcPrivateKey || null,
         })),
       })),
     };

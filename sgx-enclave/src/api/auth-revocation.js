@@ -20,10 +20,10 @@
  * authorizationJson），不采信请求中裸填的到期字段，防止平台用假的过去
  * 时间让撤销记录被提前清理。
  *
- * 落库证明：本 handler 的返回值会被 server 的 wrap 序列化为 data 并计算
- * SHA256 注入 user_report_data 生成 attestationQuote。返回值中包含落库后
- * 的撤销记录与授权原文记录，发起人验证 quote 即等于验证 SGX 确实按这份
- * 授权原文记住了这条撤销。
+ * 落库证明：本 handler 的返回值会被 server 的 wrap 序列化为 data 并附
+ * PQC 声明（对 SHA256(data) 的签名 + 度量组）。返回值中包含落库后
+ * 的撤销记录与授权原文记录，发起人验声明签名并以合约生效登记比对，
+ * 即等于验证 SGX 确实按这份授权原文记住了这条撤销。
  *
  * HTTP body 仅包含 { payload, platformSignature }，
  * 所有业务参数从验证后的 payload 解析获取。
@@ -304,7 +304,7 @@ export class AuthRevocationHandler {
    * 只读 SGX 本地 authorization_revocations 表：无论记录来自平台转发
    * （source=platform）还是合约同步缓存（source=contract）都可查到。
    * 本接口不查合约、不验证平台签名或 Passkey，任何人可调用；返回值同样
-   * 经 server 的 wrap 生成 attestationQuote，查询者可验证结果确出自 enclave。
+   * 经 server 的 wrap 附 PQC 声明，查询者可验证结果确出自 enclave。
    *
    * 请求体（直传字段，或放在 payload 中均可），三种查询方式：
    *   1. 批量精确查询：{ keys: [{ userId, authorizationId }, ...] }

@@ -14,9 +14,11 @@
 
 import { WebSocketServer, WebSocket } from 'ws';
 import { createRequire } from 'module';
+import { createHash, X509Certificate } from 'crypto';
 import { SyncEngine } from '@xnetx/raft-hlc-sync';
 import { createSQLiteAdapter, registerBusinessTables, ensureEntriesAppliedLocally } from './sync-adapter.js';
 import { getMonotonicNow, getMonotonicMs } from '../utils/monotonic-clock.js';
+import { verifyDeclarationWithRegistry } from '../modules/pqc/declaration-verifier.js';
 
 const require_fn = createRequire(import.meta.url);
 const os = require_fn('os');
@@ -35,6 +37,15 @@ const CLEANUP_INTERVAL_MS = 3600000;
 const PEER_WATERMARK_RETENTION_MS = 7 * 24 * 3600 * 1000; // peer 水位保留期：节点超过 7 天未再出现即清理其 _sync_peers 水位行
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 45000;
+/** 证书公钥（SPKI DER）的 SHA256——PQC 声明与本条 TLS 连接的绑定值 */
+function certPublicKeyHash(certPemOrDer) {
+    const x509 = new X509Certificate(certPemOrDer);
+    const spki = x509.publicKey.export({ type: 'spki', format: 'der' });
+    return createHash('sha256').update(spki).digest('hex');
+}
+
+const ATTESTATION_GATE_TIMEOUT_MS = 15000;
+
 const DEFAULT_LISTEN_PORT = 3307;
 const DEFAULT_NUM_SHARDS = 16;
 const PROXY_WAIT_MS = 6000;
@@ -124,6 +135,23 @@ export class SyncManager {
         // 自然无从向它发送、它发来的数据也无处投递。
         this._ratlsMandatory = !!(this._cert && this._key &&
             this.raTlsOptions && !this.raTlsOptions.allowNonRaTls);
+
+        // PQC 声明门：注入了 PQC 身份与合约客户端、且处于强制模式时，
+        // 注册前的身份验证改走 PQC 声明（见 _tryPeerAttestation）：对端在
+        // 连接建立后第一时间发来声明（绑定其证书公钥哈希），本端验签并以
+        // 合约生效登记比对度量与公钥，通过才完成注册。证书本身只作传输
+        // 层加密与声明绑定对象，不再验其中的 Quote。
+        this.pqcIdentity = options.pqcIdentity || null;
+        this._pqcGateEnabled = !!(this._ratlsMandatory && this.pqcIdentity && this._contractClient);
+        this._ownCertPubKeyHash = null;
+        if (this._pqcGateEnabled) {
+            try {
+                this._ownCertPubKeyHash = certPublicKeyHash(this._cert);
+            } catch (err) {
+                console.error('[SyncManager] Failed to hash own certificate public key:', err.message);
+                this._pqcGateEnabled = false;
+            }
+        }
 
         // ===== 创建 SyncEngine（核心算法引擎）=====
         const dbAdapter = createSQLiteAdapter(options.db);
@@ -511,6 +539,18 @@ export class SyncManager {
                 };
                 this._httpsServer = https.createServer(httpsOptions);
                 this._httpsServer.on('secureConnection', (tlsSocket) => {
+                    if (this._pqcGateEnabled) {
+                        // PQC 声明门：注册等对端声明验过（wss 层收到声明后
+                        // settle）；失败/超时随套接字销毁，缓冲消息一并丢弃
+                        const gate = this._makeAttestationGate();
+                        tlsSocket._pqcGate = gate;
+                        tlsSocket._ratlsVerifyPromise = gate.promise;
+                        gate.promise.catch((err) => {
+                            console.error('[SyncManager] Inbound PQC attestation failed:', err.message);
+                            tlsSocket.destroy();
+                        });
+                        return;
+                    }
                     const verifyPromise = this._verifyPeerCert(tlsSocket, 'client');
                     if (this._ratlsMandatory) {
                         // 强制验证模式：把验证 Promise 留给 wss connection
@@ -580,9 +620,16 @@ export class SyncManager {
                     doRegister();
                 }
 
+                // PQC 声明门：连接一建立就发本端声明（注册前就要发——对端
+                // 的门也在等这一份；声明本身不承载业务数据）
+                if (this._pqcGateEnabled) this._sendOwnAttestation(ws);
+
                 ws.on('message', (data) => {
                     if (!registered) {
-                        // 未注册：只缓冲不处理（上限防未验证对端灌满内存）
+                        // 未注册：声明消息喂给门，其余只缓冲不处理（上限防未验证对端灌满内存）
+                        if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) {
+                            if (this._tryPeerAttestation(data.toString(), req.socket._pqcGate, req.socket)) return;
+                        }
                         if (earlyMessages.length < 1024) earlyMessages.push(data);
                         return;
                     }
@@ -617,6 +664,60 @@ export class SyncManager {
         if (!result.valid) {
             throw new Error('RA-TLS verification failed for ' + role + ': ' + result.reason);
         }
+    }
+
+    // ========== PQC 声明门（取代 Quote 验证） ==========
+
+    /**
+     * 声明门的 deferred：注册流程等它的结果；超时未收到合格声明即拒绝。
+     * resolve/reject 后再到的结果是 no-op（Promise 语义）。
+     */
+    _makeAttestationGate() {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        const gate = { promise, resolve, reject, claimed: false };
+        setTimeout(() => reject(new Error('PQC attestation timed out')), ATTESTATION_GATE_TIMEOUT_MS);
+        return gate;
+    }
+
+    /** 本端声明：绑定本端证书公钥哈希——声明与这条 TLS 连接同属一个实例 */
+    _ownDeclaration() {
+        return this.pqcIdentity.createDeclaration(this._ownCertPubKeyHash);
+    }
+
+    _sendOwnAttestation(ws) {
+        try {
+            ws.send(JSON.stringify({ type: 'pqc-attestation', declaration: this._ownDeclaration() }));
+        } catch (err) {
+            console.error('[SyncManager] Failed to send PQC attestation:', err.message);
+        }
+    }
+
+    /**
+     * 试处理一条对端声明消息：是声明消息则接管（异步验证后 settle 门，
+     * 返回 true）；不是则返回 false，交回原消息路径。验证内容：签名
+     * 有效、绑定哈希等于对端证书公钥哈希（防声明被搬到别的连接上
+     * 重放）、度量与公钥与合约生效登记逐字一致。合约读不到按拒绝处理。
+     */
+    _tryPeerAttestation(msgStr, gate, tlsSocket) {
+        let msg;
+        try { msg = JSON.parse(msgStr); } catch { return false; }
+        if (!msg || msg.type !== 'pqc-attestation' || !msg.declaration) return false;
+        if (gate.claimed) return true; // 只认第一份声明
+        gate.claimed = true;
+        (async () => {
+            try {
+                const peerCert = tlsSocket.getPeerCertificate(true);
+                if (!peerCert || !peerCert.raw) throw new Error('peer certificate unavailable');
+                const expectedBoundHash = certPublicKeyHash(peerCert.raw);
+                const ok = await verifyDeclarationWithRegistry(msg.declaration, this._contractClient, expectedBoundHash);
+                if (!ok) throw new Error('declaration does not verify against the contract registry');
+                gate.resolve();
+            } catch (err) {
+                gate.reject(err);
+            }
+        })();
+        return true;
     }
 
     // ========== 连接远程节点 ==========
@@ -665,6 +766,21 @@ export class SyncManager {
             ws.on('open', () => {
                 console.log('[SyncManager] Connected to peer: ' + url);
 
+                if (this._pqcGateEnabled) {
+                    // PQC 声明门：立即发本端声明，完成注册等对端声明验过
+                    const gate = this._makeAttestationGate();
+                    ws._pqcGate = gate;
+                    this._sendOwnAttestation(ws);
+                    gate.promise.then(() => {
+                        this._finishOutboundConnect(url, ws);
+                        flushEarlyMessages();
+                    }).catch((err) => {
+                        console.error('[SyncManager] Outbound PQC attestation failed for ' + url + ':', err.message);
+                        ws.close();
+                    });
+                    return;
+                }
+
                 if (this._cert && this._key && this.verifier) {
                     const rawSocket = ws._socket;
                     if (rawSocket && typeof rawSocket.getPeerCertificate === 'function') {
@@ -689,6 +805,10 @@ export class SyncManager {
 
             ws.on('message', (data) => {
                 if (!ws._finishedConnect) {
+                    // 未完成注册：声明消息喂给门，其余只缓冲
+                    if (this._pqcGateEnabled && ws._pqcGate && ws._socket) {
+                        if (this._tryPeerAttestation(data.toString(), ws._pqcGate, ws._socket)) return;
+                    }
                     if (earlyMessages.length < 1024) earlyMessages.push(data);
                     return;
                 }

@@ -73,6 +73,43 @@ contract WalletTrustContract is Ownable {
     /// @dev mrenclave => 在数组中的索引
     mapping(bytes32 => uint256) internal _enclaveWhitelistIndex;
 
+    // ============ Enclave 身份登记（PQC 转交：提交 → 批准 → 生效） ============
+
+    /// @dev 登记状态：待批准不产生任何信任；只有生效条目可作验证锚；无效为终态，不复活
+    enum EnclaveIdentityStatus { Pending, Active, Invalid }
+
+    /// @dev 一条 enclave 身份登记：度量组 + PQC 公钥 + enclave 对整组身份信息的签名
+    struct EnclaveIdentityEntry {
+        bytes32 mrenclave;
+        bytes32 mrsigner;
+        uint16 isvprodid;
+        uint16 isvsvn;
+        EnclaveIdentityStatus status;
+        address submitter;
+        uint64 submittedAt;
+    }
+
+    /// @dev 提交入参（id、状态、提交者、时间由合约填）
+    struct EnclaveIdentitySubmission {
+        bytes32 mrenclave;
+        bytes32 mrsigner;
+        uint16 isvprodid;
+        uint16 isvsvn;
+        bytes identityProof;
+    }
+
+    EnclaveIdentityEntry[] internal _enclaveIdentityEntries;
+    /// @dev 登记 id => 身份证明（公钥 ‖ 签名拼接，与条目分开存：条目只留定长字段）
+    mapping(uint256 => bytes) internal _identityProofs;
+    /// @dev keccak256(pqcPublicKey) => 该公钥最新一条登记的 id（0 表示无）
+    mapping(bytes32 => uint256) internal _identityEntryByPubKeyHash;
+    uint256 internal _nextIdentityId = 1;
+    /// @dev 批量写操作单笔上限（提交侧逐条处理成本随条数线性增长，超限拆多笔）
+    uint256 internal constant MAX_IDENTITY_BATCH = 32;
+    /// @dev ML-DSA-65 公钥长度与身份证明总长（公钥 ‖ 签名拼接，字节）
+    uint256 internal constant PQC_PUBLIC_KEY_LENGTH = 1952;
+    uint256 internal constant PQC_IDENTITY_PROOF_LENGTH = 5261;
+
     // ============ 平台白名单 ============
 
     /// @dev 平台公钥白名单（secp256k1 地址格式）
@@ -103,6 +140,9 @@ contract WalletTrustContract is Ownable {
     event PlatformAddressRemoved(address indexed addr);
     event EnclaveIdentityAdded(bytes32 mrenclave, bytes32 mrsigner, string description);
     event EnclaveIdentityRemoved(bytes32 mrenclave);
+    event EnclaveIdentitySubmitted(uint256 indexed id, bytes32 indexed pubKeyHash);
+    event EnclaveIdentityApproved(uint256 indexed id);
+    event EnclaveIdentityInvalidated(uint256 indexed id);
     event AuthorizationRevoked(
         string userId,
         string authorizationId,
@@ -228,6 +268,162 @@ contract WalletTrustContract is Ownable {
     /// @dev 获取所有 Enclave 白名单
     function getEnclaveWhitelist() external view returns (EnclaveIdentity[] memory) {
         return _enclaveWhitelist;
+    }
+
+    // ============ Enclave 身份登记管理（PQC 转交） ============
+
+    /**
+     * @dev 提交 enclave 身份登记（任何人可提交，提交本身不产生任何信任）。
+     * 入参是 enclave 出示的整组身份信息：度量组 + 身份证明（PQC 公钥与
+     * enclave 对整组信息的签名拼接）。字段与签名一经落盘不可更改。
+     * EVM 没有 ML-DSA 验签能力，链上不在提交时验签——待批准状态零信任，
+     * owner 批准前须以链下验签核对字段与签名一致、并对代码度量对账；
+     * 未经批准的条目不被任何验证方接受。
+     * 同一公钥已有待批准或生效条目时拒绝重复提交；其最新条目为无效时
+     * 允许重新提交（新条目、新 id）。
+     * 逐条独立处理：单条不合格只跳过、在返回值对应下标报 false，其余照常。
+     * @return results 与入参等长、逐下标对应的处理结果
+     */
+    function submitEnclaveIdentities(EnclaveIdentitySubmission[] calldata submissions)
+        external
+        returns (bool[] memory results)
+    {
+        _checkBatchSize(submissions.length);
+        results = new bool[](submissions.length);
+        for (uint256 i = 0; i < submissions.length; i++) {
+            results[i] = _submitIdentityOne(submissions[i]);
+        }
+    }
+
+    function _submitIdentityOne(EnclaveIdentitySubmission calldata sub) internal returns (bool) {
+        if (sub.mrenclave == bytes32(0)) return false;
+        if (sub.identityProof.length != PQC_IDENTITY_PROOF_LENGTH) return false;
+        bytes32 pubKeyHash = keccak256(sub.identityProof[:PQC_PUBLIC_KEY_LENGTH]);
+        uint256 existingId = _identityEntryByPubKeyHash[pubKeyHash];
+        if (existingId != 0) {
+            EnclaveIdentityStatus st = _enclaveIdentityEntries[existingId - 1].status;
+            if (st == EnclaveIdentityStatus.Pending || st == EnclaveIdentityStatus.Active) return false;
+        }
+        uint256 id = _nextIdentityId++;
+        _enclaveIdentityEntries.push();
+        EnclaveIdentityEntry storage entry = _enclaveIdentityEntries[id - 1];
+        entry.mrenclave = sub.mrenclave;
+        entry.mrsigner = sub.mrsigner;
+        entry.isvprodid = sub.isvprodid;
+        entry.isvsvn = sub.isvsvn;
+        entry.submitter = msg.sender;
+        entry.submittedAt = uint64(block.timestamp);
+        _identityProofs[id] = sub.identityProof;
+        _identityEntryByPubKeyHash[pubKeyHash] = id;
+        emit EnclaveIdentitySubmitted(id, pubKeyHash);
+        return true;
+    }
+
+    /// @dev 批量写操作的前置检查（非空且不超单笔上限）
+    function _checkBatchSize(uint256 n) internal pure {
+        require(n > 0, "Empty batch");
+        require(n <= MAX_IDENTITY_BATCH, "Batch too large");
+    }
+
+    /// @dev 批准登记（仅 Owner）：待批准 → 生效
+    function approveEnclaveIdentities(uint256[] calldata ids) external onlyOwner returns (bool[] memory) {
+        return _transitionIdentities(ids, true);
+    }
+
+    /// @dev 置无效（仅 Owner）：待批准或生效 → 无效（终态，不复活）
+    function invalidateEnclaveIdentities(uint256[] calldata ids) external onlyOwner returns (bool[] memory) {
+        return _transitionIdentities(ids, false);
+    }
+
+    /**
+     * @dev 状态转移的批量骨架：逐条独立处理、按序执行——同一批内重复的
+     * id，后一次看到的是已更新的状态，按不合资格报 false。
+     * 已生效条目置无效即吊销该实例身份：各验证方下一次查合约起不再
+     * 接受其声明。
+     */
+    function _transitionIdentities(uint256[] calldata ids, bool approve) internal returns (bool[] memory results) {
+        _checkBatchSize(ids.length);
+        results = new bool[](ids.length);
+        for (uint256 i = 0; i < ids.length; i++) {
+            uint256 id = ids[i];
+            if (id == 0 || id > _enclaveIdentityEntries.length) continue;
+            EnclaveIdentityEntry storage entry = _enclaveIdentityEntries[id - 1];
+            if (approve) {
+                if (entry.status != EnclaveIdentityStatus.Pending) continue;
+                entry.status = EnclaveIdentityStatus.Active;
+                emit EnclaveIdentityApproved(id);
+            } else {
+                if (entry.status == EnclaveIdentityStatus.Invalid) continue;
+                entry.status = EnclaveIdentityStatus.Invalid;
+                emit EnclaveIdentityInvalidated(id);
+            }
+            results[i] = true;
+        }
+    }
+
+    /// @dev 无生效登记时的统一空结果（entryId 为 0、状态为 Invalid）
+    function _noActiveIdentity()
+        internal
+        pure
+        returns (uint256, bytes32, bytes32, uint16, uint16, EnclaveIdentityStatus)
+    {
+        return (0, bytes32(0), bytes32(0), 0, 0, EnclaveIdentityStatus.Invalid);
+    }
+
+    /// @dev 按 id 取登记条目（不存在即 revert）
+    function _identityEntry(uint256 id) internal view returns (EnclaveIdentityEntry storage) {
+        require(id > 0 && id <= _enclaveIdentityEntries.length, "Entry not found");
+        return _enclaveIdentityEntries[id - 1];
+    }
+
+    /// @dev 按 id 读一条登记的标量字段（身份证明体量大，分开读）
+    function getEnclaveIdentityEntry(uint256 id)
+        external
+        view
+        returns (
+            uint256 entryId,
+            bytes32 mrenclave,
+            bytes32 mrsigner,
+            uint16 isvprodid,
+            uint16 isvsvn,
+            EnclaveIdentityStatus status,
+            address submitter,
+            uint64 submittedAt
+        )
+    {
+        EnclaveIdentityEntry storage e = _identityEntry(id);
+        return (id, e.mrenclave, e.mrsigner, e.isvprodid, e.isvsvn, e.status, e.submitter, e.submittedAt);
+    }
+
+    /// @dev 按 id 读一条登记的身份证明（公钥 ‖ 签名拼接；owner 批准前链下验签用）
+    function getEnclaveIdentityProof(uint256 id) external view returns (bytes memory) {
+        _identityEntry(id);
+        return _identityProofs[id];
+    }
+
+    /**
+     * @dev 按 PQC 公钥查当前生效登记的标量字段：该公钥的最新条目不是
+     * 生效状态时 entryId 为 0、status 为 Invalid。验证方以此为锚：条目
+     * 生效、且声明中的度量与条目逐字相等、声明签名验过，才接受一份
+     * PQC 声明。
+     */
+    function getActiveEnclaveIdentityByPubKey(bytes calldata pqcPublicKey)
+        external
+        view
+        returns (
+            uint256 entryId,
+            bytes32 mrenclave,
+            bytes32 mrsigner,
+            uint16 isvprodid,
+            uint16 isvsvn,
+            EnclaveIdentityStatus status
+        )
+    {
+        uint256 id = _identityEntryByPubKeyHash[keccak256(pqcPublicKey)];
+        if (id == 0) return _noActiveIdentity();
+        EnclaveIdentityEntry storage e = _enclaveIdentityEntries[id - 1];
+        if (e.status != EnclaveIdentityStatus.Active) return _noActiveIdentity();
+        return (id, e.mrenclave, e.mrsigner, e.isvprodid, e.isvsvn, e.status);
     }
 
     // ============ 平台白名单管理（Owner 权限） ============

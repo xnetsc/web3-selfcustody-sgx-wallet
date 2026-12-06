@@ -2,8 +2,9 @@
  * 钱包导入模块
  * 两步导入流程：初始化密钥交换 → 接收加密数据并解密存储
  *
- * 支持两种密钥交换方式：
- * - ECDH（默认）：SGX 生成 ECDH 密钥对，返回公钥；客户端用共享密钥加密数据
+ * 支持三种密钥交换方式：
+ * - 混合（默认）：ECDH + ML-KEM-768 并行协商，两份秘密合并派生会话密钥
+ * - ECDH：SGX 生成 ECDH 密钥对，返回公钥；客户端用共享密钥加密数据（升级前会话的完成路径）
  * - RSA：客户端提供 RSA 公钥，SGX 生成 AES 密钥并用 RSA 加密返回；客户端用 AES 密钥加密数据
  *
  * 支持批量导入：一次可导入多个钱包（私钥 + 助记词混合，可跨 userId）
@@ -14,7 +15,8 @@
  */
 
 import crypto from 'crypto';
-import { deriveSharedSecret, decrypt } from './ecdh.js';
+import { deriveSharedSecret, deriveHybridSharedSecret, decapsulateHybrid, decrypt } from './ecdh.js';
+import { generateAccountPqcKeyPair } from '../pqc/account-keys.js';
 import { validateMnemonic, deriveWallet, privateKeyToAddress } from '../wallet-management/hd-wallet.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow } from '../../utils/monotonic-clock.js';
@@ -52,13 +54,13 @@ export class KeyImporter {
    * @returns {Promise<Object>} ECDH: { sessionId, enclavePublicKey, keyType } | RSA: { sessionId, encryptedAESKey, keyType }
    */
   async initImport(userId, importType, expireSeconds, rsaPublicKey) {
-    console.log(`[KeyImporter] initImport: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, mode=${rsaPublicKey ? 'rsa' : 'ecdh'}`);
+    console.log(`[KeyImporter] initImport: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, mode=${rsaPublicKey ? 'rsa' : 'hybrid'}`);
 
     let result;
     if (rsaPublicKey) {
       result = await this._sessionManager.createRSASession(userId, importType, expireSeconds, rsaPublicKey);
     } else {
-      result = await this._sessionManager.createECDHSession(userId, importType, expireSeconds);
+      result = await this._sessionManager.createHybridSession(userId, importType, expireSeconds);
     }
 
     console.log(`[KeyImporter] initImport: session created, sessionId=${result.sessionId}, keyType=${result.keyType}`);
@@ -79,7 +81,7 @@ export class KeyImporter {
    * @param {Array<{chainId: number, coinType: number}>} [chains] - 链列表（单个导入时使用）
    * @returns {Promise<Object>} 导入结果
    */
-  async completeImport(sessionId, peerPublicKey, encryptedData, walletId, chains, allowedUserIds = null) {
+  async completeImport(sessionId, peerPublicKey, encryptedData, walletId, chains, allowedUserIds = null, kemCiphertext = null) {
     console.log(`[KeyImporter] completeImport: sessionId=${sessionId}`);
 
     // 1. 查找会话（校验过期）
@@ -92,7 +94,17 @@ export class KeyImporter {
 
     // 2. 根据 keyType 获取解密密钥
     let decryptionKey;
-    if (session.keyType === 'ecdh') {
+    if (session.keyType === 'hybrid') {
+      if (!peerPublicKey) {
+        throw new Error('peerPublicKey is required for hybrid mode');
+      }
+      if (!kemCiphertext) {
+        throw new Error('kemCiphertext is required for hybrid mode');
+      }
+      const material = JSON.parse(session.secretKey);
+      const kemSharedSecret = decapsulateHybrid(material.kemSecretKey, kemCiphertext);
+      decryptionKey = deriveHybridSharedSecret(material.ecdhPrivateKey, peerPublicKey, kemSharedSecret);
+    } else if (session.keyType === 'ecdh') {
       if (!peerPublicKey) {
         throw new Error('peerPublicKey is required for ECDH mode');
       }
@@ -142,10 +154,11 @@ export class KeyImporter {
 
     if (importType === 'private_key') {
       const address = privateKeyToAddress(plaintext);
+      const pair = generateAccountPqcKeyPair();
       conn.query(
-        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, created_at, _hlc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [userId, finalWalletId, 'imported_key', null, chains[0].chainId, chains[0].coinType, address, plaintext, getMonotonicSqliteNow(), ts]
+        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, pqc_public_key, pqc_private_key, created_at, _hlc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [userId, finalWalletId, 'imported_key', null, chains[0].chainId, chains[0].coinType, address, plaintext, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
       );
       result = { walletId: finalWalletId, address };
     } else if (importType === 'mnemonic') {
@@ -163,10 +176,11 @@ export class KeyImporter {
       for (const chain of chains) {
         if (existingChainIds.has(chain.chainId)) continue;
         const derived = deriveWallet(plaintext, chain.coinType);
+        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [userId, finalWalletId, 'imported_mnemonic', plaintext, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [userId, finalWalletId, 'imported_mnemonic', plaintext, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
         );
         wallets.push({
           chainId: chain.chainId,
@@ -254,10 +268,11 @@ export class KeyImporter {
 
       if (item.type === 'private_key') {
         const address = privateKeyToAddress(item.data);
+        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [itemUserId, itemWalletId, 'imported_key', null, item.chains[0].chainId, item.chains[0].coinType, address, item.data, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, pqc_public_key, pqc_private_key, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [itemUserId, itemWalletId, 'imported_key', null, item.chains[0].chainId, item.chains[0].coinType, address, item.data, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
         );
         results.push({ walletId: itemWalletId, address });
       } else if (item.type === 'mnemonic') {
@@ -267,10 +282,11 @@ export class KeyImporter {
         const wallets = [];
         for (const chain of item.chains) {
           const derived = deriveWallet(item.data, chain.coinType);
+          const pair = generateAccountPqcKeyPair();
           conn.query(
-            `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [itemUserId, itemWalletId, 'imported_mnemonic', item.data, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, getMonotonicSqliteNow(), ts]
+            `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [itemUserId, itemWalletId, 'imported_mnemonic', item.data, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
           );
           wallets.push({
             chainId: chain.chainId,

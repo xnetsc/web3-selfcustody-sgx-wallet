@@ -14,6 +14,12 @@ export const CONTRACT_ABI = [
   // ===== Enclave 白名单（RA-TLS 验证用） =====
   'function getEnclaveWhitelist() view returns (tuple(bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, string description)[])',
   'function isEnclaveWhitelisted(bytes32) view returns (bool)',
+  'function submitEnclaveIdentities(tuple(bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, bytes identityProof)[] submissions) returns (bool[])',
+  'function approveEnclaveIdentities(uint256[] ids) returns (bool[])',
+  'function invalidateEnclaveIdentities(uint256[] ids) returns (bool[])',
+  'function getEnclaveIdentityEntry(uint256 id) view returns (uint256 entryId, bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, uint8 status, address submitter, uint64 submittedAt)',
+  'function getEnclaveIdentityProof(uint256 id) view returns (bytes)',
+  'function getActiveEnclaveIdentityByPubKey(bytes pqcPublicKey) view returns (uint256 entryId, bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, uint8 status)',
 
   // ===== 平台白名单 =====
   'function getPlatformWhitelist() view returns (address[])',

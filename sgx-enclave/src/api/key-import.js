@@ -112,7 +112,10 @@ export class KeyImportHandler {
       keyType: session.keyType,
     };
 
-    if (session.keyType === 'ecdh') {
+    if (session.keyType === 'hybrid') {
+      response.enclavePublicKey = session.enclavePublicKey;
+      response.enclaveKemPublicKey = session.enclaveKemPublicKey;
+    } else if (session.keyType === 'ecdh') {
       response.enclavePublicKey = session.enclavePublicKey;
     } else {
       response.encryptedAESKey = session.encryptedAESKey;
@@ -206,7 +209,8 @@ export class KeyImportHandler {
       request.encryptedData,
       request.walletId,
       request.chains,
-      emergencyAllowedUserIds
+      emergencyAllowedUserIds,
+      request.kemCiphertext || null
     );
 
     // 应急路径：为实际导入到的每个用户各记一次使用并各写一条执行日志

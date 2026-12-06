@@ -184,6 +184,7 @@ export class ExportFlowHandler {
       userId: request.userId,
       ...(request.rsaPublicKey ? { rsaPublicKey: request.rsaPublicKey } : {}),
       ...(request.peerPublicKey ? { peerPublicKey: request.peerPublicKey } : {}),
+      ...(request.peerKemPublicKey ? { peerKemPublicKey: request.peerKemPublicKey } : {}),
     };
     for (const [key, actualValue] of Object.entries(simpleFields)) {
       if (intent[key] !== actualValue) {
@@ -265,7 +266,7 @@ export class ExportFlowHandler {
     // 发起批量导出（两种模式都在 init 时加密数据并返回）
     const keyExchangeParams = request.rsaPublicKey
       ? { rsaPublicKey: request.rsaPublicKey }
-      : { peerPublicKey: request.peerPublicKey };
+      : { peerPublicKey: request.peerPublicKey, peerKemPublicKey: request.peerKemPublicKey };
 
     const exportResult = await this._keyExporter.initiateExport(
       request.userId,
@@ -282,7 +283,11 @@ export class ExportFlowHandler {
       encryptedData: exportResult.encryptedWalletData,
     };
 
-    if (exportResult.keyType === 'ecdh') {
+    if (exportResult.keyType === 'hybrid') {
+      // 混合：返回 SGX 的 ECDH 公钥与 KEM 密文（客户端解封装得 KEM 秘密，与 ECDH 秘密合并派生解密）
+      response.enclavePublicKey = exportResult.enclavePublicKey;
+      response.kemCiphertext = exportResult.kemCiphertext;
+    } else if (exportResult.keyType === 'ecdh') {
       // ECDH：返回 SGX 的 ECDH 公钥（客户端用自己私钥+此公钥算出共享密钥解密）
       response.enclavePublicKey = exportResult.enclavePublicKey;
     } else {

@@ -1,0 +1,132 @@
+/**
+ * PQC 声明门端到端测试 —— 两个真实 SyncManager（WSS）+ 真实 PqcIdentity
+ *
+ * 强制模式下注入 PQC 身份与合约客户端后，注册前的身份验证改走 PQC
+ * 声明：双方在连接建立后互发声明（绑定各自证书公钥哈希），验签并以
+ * 合约生效登记比对度量与公钥，通过才注册。
+ *   场景 1：登记齐全 → 双向注册成功（peer 出现在对方的连接表里）
+ *   场景 2：登记缺失（合约查不到生效条目）→ 双方都不注册，连接关闭
+ *
+ * 运行: node --test test-integration/p2p-pqc-gate.test.mjs
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SyncManager } from '../sgx-enclave/src/sync/sync-manager.js';
+import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
+
+const require_fn = createRequire(import.meta.url);
+const Database = require_fn('../sgx-enclave/node_modules/better-sqlite3');
+const { HLC } = require_fn('../sgx-enclave/node_modules/@xnetx/raft-hlc-sync/index.js');
+const { generateRaTlsCertificate } = require_fn('../sgx-enclave/node_modules/@xnetx/sgx-ra-tls-verify/index.mjs');
+const { ALL_TABLE_SQLS } = await import('../sgx-enclave/src/database/schema.js');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function createDb() {
+  const db = new Database(':memory:');
+  db.pragma('journal_mode = WAL');
+  for (const { sql, indexes } of ALL_TABLE_SQLS) {
+    db.exec(sql);
+    for (const idx of indexes) db.exec(idx);
+  }
+  return db;
+}
+
+const MEASUREMENTS = {
+  A: { mrenclave: 'a1'.repeat(32), mrsigner: 'a2'.repeat(32), isvprodid: 1, isvsvn: 1 },
+  B: { mrenclave: 'b1'.repeat(32), mrsigner: 'b2'.repeat(32), isvprodid: 1, isvsvn: 1 },
+};
+
+function makeIdentity(which) {
+  return new PqcIdentity({
+    connectionManager: { db: new Database(':memory:') },
+    measurementProvider: () => MEASUREMENTS[which],
+  });
+}
+
+// 合约客户端桩：登记表按公钥索引；registered=false 时模拟查不到生效条目
+function makeRegistryStub(identities, registered) {
+  const byPubKey = new Map();
+  for (const [which, id] of Object.entries(identities)) {
+    byPubKey.set(id.getPublicKeyHex(), { entryId: 1, ...MEASUREMENTS[which], status: 1 });
+  }
+  return {
+    async getActiveEnclaveIdentity(pubKeyHex) {
+      if (!registered) return null;
+      return byPubKey.get(pubKeyHex.replace(/^0x/, '')) || null;
+    },
+    async refreshCache() {},
+    getPinnedIdentity: () => null,
+  };
+}
+
+async function makeNode({ which, port, peerUrls, registry, identity }) {
+  const { certPem, keyPem } = await generateRaTlsCertificate({
+    produceQuote: async () => null,
+    subjectCommonName: 'SGX RA-TLS',
+    validityDays: 365,
+  });
+  const certPath = path.join(os.tmpdir(), `pqc-gate-${which}-${port}.pem`);
+  fs.writeFileSync(certPath, certPem);
+  const mgr = new SyncManager({
+    db: createDb(),
+    hlc: new HLC('pqc-gate-' + which, () => ({ value: Date.now(), unit: 'ms' })),
+    peerUrls,
+    listenPort: port,
+    contractClient: registry,
+    pqcIdentity: identity,
+    getMinQuorum: () => 1,
+    raTlsOptions: { certPath, keyPem, allowNonRaTls: false },
+    verifier: null,
+  });
+  return mgr;
+}
+
+async function waitFor(fn, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (fn()) return true;
+    await sleep(100);
+  }
+  return fn();
+}
+
+test('PQC gate: both nodes register when the registry has their active entries', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  // 注意：节点须用与登记桩同一把身份钥匙——这里直接复用同一实例
+  const a = await makeNode({ which: 'A', port: 3391, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3392, peerUrls: ['wss://127.0.0.1:3391'], registry, identity: idB });
+  try {
+    await a.start();
+    await b.start();
+    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
+    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
+    assert.ok(okA && okB, `both sides registered (A=${okA}, B=${okB})`);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate: no registration when the registry has no active entry', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, false);
+  const a = await makeNode({ which: 'A', port: 3393, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3394, peerUrls: ['wss://127.0.0.1:3393'], registry, identity: idB });
+  try {
+    await a.start();
+    await b.start();
+    await sleep(3000);
+    assert.equal(a._peerWsMap.size, 0);
+    assert.equal(b._peerWsMap.size, 0);
+  } finally {
+    a.stop(); b.stop();
+  }
+});

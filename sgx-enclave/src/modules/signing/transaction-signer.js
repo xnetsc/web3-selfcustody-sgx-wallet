@@ -119,6 +119,7 @@ export class TransactionSigner {
     return {
       signedTransaction: tx.serialized,
       txHash: tx.hash,
+      unsignedHash: tx.unsignedHash,
     };
   }
 
@@ -418,6 +419,7 @@ export class TransactionSigner {
     return {
       signedTransaction: tx.serialized,
       txHash: tx.hash,
+      unsignedHash: tx.unsignedHash,
       parsedParams,
     };
   }

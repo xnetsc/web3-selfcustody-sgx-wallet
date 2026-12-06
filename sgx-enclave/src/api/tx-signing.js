@@ -17,6 +17,7 @@
 
 import { createConnProxy } from '../sync/sync-adapter.js';
 import { deriveAssetId } from '../modules/ledger/ledger-guard.js';
+import { createCoSignature } from '../modules/pqc/account-keys.js';
 
 /** 请求里的 tokenAddress 字段译为账本资产标识：合约地址直用，"<chainId>_native" 为原生币，其余返回 null 由交易形态推导 */
 function assetIdFromTokenField(tokenAddress, chainId) {
@@ -81,6 +82,16 @@ export class TxSigningHandler {
    * @param {Object} request - HTTP body: { payload, platformSignature }
    * @returns {Promise<{ success: boolean, signedTransaction?: string, txHash?: string, step?: number, reason?: string }>}
    */
+  /**
+   * PQC 副签：钱包行有成对 PQC 钥匙时，对与 ECC 签名同一份操作摘要再签
+   * 一份，挂到签名结果上。无成对钥匙（存量行）不挂——副签只增证据、
+   * 不改变既有签名与放行判定。
+   */
+  _attachCoSignature(walletRow, digestHex, signResult) {
+    const co = createCoSignature(walletRow, digestHex);
+    if (co) signResult.pqcCoSignature = co;
+  }
+
   async handleSigningRequest(request) {
     // 0. 验证平台白名单签名 + 解析 payload
     const whitelistResult = this._authEngine._whitelist.verifyRequest(request.payload, request.platformSignature);
@@ -232,6 +243,8 @@ export class TxSigningHandler {
       };
     }
 
+    this._attachCoSignature(wallet, signResult.unsignedHash, signResult);
+
     // 4. 参数验证
     if (tx.amount === undefined || tx.amount === null) {
       return {
@@ -312,6 +325,7 @@ export class TxSigningHandler {
       success: true,
       signedTransaction: signResult.signedTransaction,
       txHash: signResult.txHash,
+      ...(signResult.pqcCoSignature ? { pqcCoSignature: signResult.pqcCoSignature } : {}),
     };
   }
 
@@ -453,9 +467,11 @@ export class TxSigningHandler {
           signedTransaction: rawResult.signedTransaction,
           txHash: rawResult.txHash,
         };
+        this._attachCoSignature(walletInfo, rawResult.unsignedHash, signResult);
       } else {
         // 模式三：不可识别的任意二进制数据，做以太坊格式签名
         signResult = this._signer.signArbitraryData(rawTxHex, privateKey);
+        this._attachCoSignature(walletInfo, signResult.messageHash, signResult);
       }
     } catch (err) {
       console.log(`[TxSigning] _handleRawMode: signing failed - ${err.message}`);
@@ -525,6 +541,7 @@ export class TxSigningHandler {
       success: true,
       signedTransaction: signResult.signedTransaction,
       txHash: signResult.txHash,
+      ...(signResult.pqcCoSignature ? { pqcCoSignature: signResult.pqcCoSignature } : {}),
     };
   }
 
@@ -589,7 +606,7 @@ export class TxSigningHandler {
         const privateKey = walletInfo.privateKey.startsWith('0x') ? walletInfo.privateKey : '0x' + walletInfo.privateKey;
         if (identification.recognized) {
           const rawResult = this._signer.signRawBytes(rawTxHex, privateKey);
-          return { signedTransaction: rawResult.signedTransaction, txHash: rawResult.txHash };
+          return { signedTransaction: rawResult.signedTransaction, txHash: rawResult.txHash, unsignedHash: rawResult.unsignedHash };
         }
         return this._signer.signArbitraryData(rawTxHex, privateKey);
       };
@@ -647,6 +664,7 @@ export class TxSigningHandler {
       console.log(`[TxSigning] _handleEmergencyMode: REJECTED - ${signResult.error}`);
       return { success: false, step: 0, reason: signResult.error };
     }
+    this._attachCoSignature(walletInfo, signResult.unsignedHash || signResult.messageHash, signResult);
 
     // ===== 第四步：同一事务内落账（nonce、状态、累计、应急计数、执行日志） =====
     let executionLog = null;
@@ -704,6 +722,7 @@ export class TxSigningHandler {
       success: true,
       signedTransaction: signResult.signedTransaction,
       txHash: signResult.txHash,
+      ...(signResult.pqcCoSignature ? { pqcCoSignature: signResult.pqcCoSignature } : {}),
       emergencyAuthorizationId: auth.authorizationId,
       executionLog,
     };

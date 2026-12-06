@@ -29,6 +29,7 @@ import crypto from 'crypto';
 import { LazyConnectionManager, DB_PATH, cleanExpiredSessions, cleanExpiredExportSessions } from './src/database/index.js';
 import { CertificateVerifier } from '@xnetx/sgx-ra-tls-verify';
 import { createContractClientFromEnv } from './src/modules/contract-client/index.js';
+import { PqcIdentity } from './src/modules/pqc/pqc-identity.js';
 import { ContractPinStore } from './src/modules/contract-client/contract-pin-store.js';
 import { SyncManager } from './src/sync/sync-manager.js';
 import { createEngineFacade, shouldExecuteInternalWrite, withLocalFallback } from './src/sync/sync-adapter.js';
@@ -268,6 +269,12 @@ async function main() {
     console.warn('[SGX Enclave] RA-TLS: not available (missing cert path or in-memory key)');
   }
 
+  // PQC 身份（ML-DSA-65）：本实例的长期身份钥匙，首运行生成、落本地库。
+  // 须在 trapRawDatabases() 之前构造（构造时提取原始执行函数自持）。
+  const pqcIdentity = new PqcIdentity({ connectionManager });
+  pqcIdentity.ensureKey();
+  console.log('[SGX Enclave] PQC identity ready');
+
   syncManager = new SyncManager({
     db: connectionManager.getDatabase(),
     readDb: connectionManager.getReadDatabase(),
@@ -282,6 +289,7 @@ async function main() {
     numShards,
     getMinQuorum,
     contractClient,
+    pqcIdentity,
   });
 
   await syncManager.start();
@@ -442,6 +450,7 @@ async function main() {
     }),
     enclaveInfoHandler: new EnclaveInfoHandler({
       contractClient,
+      pqcIdentity,
     }),
     walletListForPlatformHandler: new WalletListForPlatformHandler({
       authEngine,
@@ -526,7 +535,7 @@ async function main() {
   console.log(`[SGX Enclave] Session cleanup timer started (interval=${cleanupIntervalMs / 1000}s)`);
 
   // 11. 创建 Express 应用并启动 HTTP 服务
-  const app = createApp(handlers, accountFreezeManager, syncManager);
+  const app = createApp(handlers, accountFreezeManager, syncManager, pqcIdentity);
   const server = await startServer(app);
 
   // 12. 优雅退出

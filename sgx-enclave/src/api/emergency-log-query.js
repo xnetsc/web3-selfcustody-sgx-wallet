@@ -3,10 +3,10 @@
  *
  * 只读 emergency_execution_logs 的本地同步副本（条目经业务同步已传播到
  * 全网节点，任一节点可查全部）：任何人可查，与授权撤销的公开查询同一
- * 姿态。返回值经 server 的 wrap 生成 attestationQuote，
+ * 姿态。返回值经 server 的 wrap 附 PQC 声明，
  * 且每条日志带 prev_hash/entry_hash 哈希链与 auth_hash（授权 JSON 原文
  * 的 SHA256）：读者可独立核验——重算哈希链检出改删插、用手中的授权
- * JSON 重算 auth_hash 与链上合约记录互证、验 quote 确认出自 enclave。
+ * JSON 重算 auth_hash 与链上合约记录互证、验声明确认出自 enclave。
  *
  * 过滤与分页：
  *   - 过滤字段（全部等值精确匹配）：authorizationId、userId（目标用户）、

@@ -599,6 +599,68 @@ export class ContractClient {
     return [...this._cache.enclaveWhitelist];
   }
 
+  // ===== Enclave 身份登记（PQC，实时查询合约，不走缓存） =====
+
+  /**
+   * 按 PQC 公钥查当前生效的身份登记（PQC 声明的验证锚）。
+   * 登记状态会变（批准/置无效），验证方每次都须读到最新状态，故实时
+   * 查询、不走缓存；合约不可用时抛出异常，由验证方 fail-closed。
+   * @param {string} pqcPublicKeyHex - ML-DSA-65 公钥 hex（可带 0x）
+   * @returns {Promise<null | { entryId: number, mrenclave: string, mrsigner: string, isvprodid: number, isvsvn: number, status: number }>}
+   *   无生效登记返回 null；hex 均为无 0x 小写（与 PqcIdentity 的字段口径一致）
+   */
+  async getActiveEnclaveIdentity(pqcPublicKeyHex) {
+    this._ensureInitialized();
+    if (!this._contractAvailable) {
+      throw new Error('Contract not available: cannot query enclave identity registry');
+    }
+    const pubKey = pqcPublicKeyHex.startsWith('0x') ? pqcPublicKeyHex : `0x${pqcPublicKeyHex}`;
+    const r = await this._contract.getActiveEnclaveIdentityByPubKey(pubKey);
+    if (Number(r.entryId) === 0) return null;
+    return {
+      entryId: Number(r.entryId),
+      mrenclave: r.mrenclave.replace(/^0x/, '').toLowerCase(),
+      mrsigner: r.mrsigner.replace(/^0x/, '').toLowerCase(),
+      isvprodid: Number(r.isvprodid),
+      isvsvn: Number(r.isvsvn),
+      status: Number(r.status),
+    };
+  }
+
+  /**
+   * 按 id 读一条身份登记的全部内容（标量字段 + 身份证明拆出的公钥与
+   * 签名）。供批准前的链下验签核对：把返回值组装成 PqcIdentity 的身份
+   * 信息形状即可用 verifyIdentityInfo 校验。
+   * @param {number} entryId
+   * @returns {Promise<null | Object>} 条目不存在返回 null
+   */
+  async getEnclaveIdentityEntry(entryId) {
+    this._ensureInitialized();
+    if (!this._contractAvailable) {
+      throw new Error('Contract not available: cannot query enclave identity registry');
+    }
+    let r;
+    try {
+      r = await this._contract.getEnclaveIdentityEntry(entryId);
+    } catch {
+      return null;
+    }
+    const proof = await this._contract.getEnclaveIdentityProof(entryId);
+    const proofBuf = Buffer.from(proof.replace(/^0x/, ''), 'hex');
+    return {
+      entryId: Number(r.entryId),
+      mrenclave: r.mrenclave.replace(/^0x/, '').toLowerCase(),
+      mrsigner: r.mrsigner.replace(/^0x/, '').toLowerCase(),
+      isvprodid: Number(r.isvprodid),
+      isvsvn: Number(r.isvsvn),
+      status: Number(r.status),
+      submitter: r.submitter,
+      submittedAt: Number(r.submittedAt),
+      pqcPublicKey: proofBuf.subarray(0, 1952).toString('hex'),
+      identitySignature: proofBuf.subarray(1952).toString('hex'),
+    };
+  }
+
   // ===== 授权撤销（实时查询合约，不走缓存） =====
 
   /**

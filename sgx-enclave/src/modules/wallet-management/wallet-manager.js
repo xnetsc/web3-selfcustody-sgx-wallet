@@ -10,6 +10,7 @@
 
 import { v4 as uuidv4 } from 'uuid';
 import { generateMnemonic, validateMnemonic, deriveWallet, privateKeyToAddress } from './hd-wallet.js';
+import { generateAccountPqcKeyPair } from '../pqc/account-keys.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow } from '../../utils/monotonic-clock.js';
 
@@ -78,10 +79,11 @@ export class WalletManager {
       }
 
       for (const w of wallets) {
+        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [userId, finalWalletId, 'native', mnemonic, w.chainId, w.coinType, w.address, w.privateKey, w.derivationPath, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [userId, finalWalletId, 'native', mnemonic, w.chainId, w.coinType, w.address, w.privateKey, w.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
         );
       }
 
@@ -122,10 +124,11 @@ export class WalletManager {
 
     await this._engine.write(async (db) => {
       const ts = this._engine.hlc.tick();
+      const pair = generateAccountPqcKeyPair();
       db.run(
-        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, created_at, _hlc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [userId, finalWalletId, 'imported_key', null, chainId, coinType, address, privateKey, getMonotonicSqliteNow(), ts]
+        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, pqc_public_key, pqc_private_key, created_at, _hlc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [userId, finalWalletId, 'imported_key', null, chainId, coinType, address, privateKey, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
       );
     }, userId);
 
@@ -173,10 +176,11 @@ export class WalletManager {
         }
 
         const derived = deriveWallet(mnemonic, chain.coinType);
+        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [userId, finalWalletId, 'imported_mnemonic', mnemonic, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [userId, finalWalletId, 'imported_mnemonic', mnemonic, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
         );
 
         wallets.push({
@@ -339,7 +343,7 @@ export class WalletManager {
     }
 
     const rows = await this._db.readQuery(
-      'SELECT wallet_id, wallet_type, private_key, derivation_path FROM wallets WHERE user_id = ? AND chain_id = ? AND address = ?',
+      'SELECT wallet_id, wallet_type, private_key, derivation_path, pqc_public_key, pqc_private_key FROM wallets WHERE user_id = ? AND chain_id = ? AND address = ?',
       [userId, chainId, address]
     );
 
@@ -352,6 +356,8 @@ export class WalletManager {
       walletType: rows[0].wallet_type,
       privateKey: rows[0].private_key,
       derivationPath: rows[0].derivation_path,
+      pqcPublicKey: rows[0].pqc_public_key || null,
+      pqcPrivateKey: rows[0].pqc_private_key || null,
     };
   }
 

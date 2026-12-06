@@ -19,6 +19,7 @@ import path from 'path';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import cborPkg from 'cbor';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 const { encode: cborEncode } = cborPkg;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -462,18 +463,18 @@ function httpPost(apiPath, body) {
 
 /**
  * 解析统一远程证明响应格式
- * 200 响应格式: { attestationQuote: "hex...", data: "JSON字符串" }
+ * 200 响应格式: { attestation: <PQC 声明>, data: "JSON字符串" }
  * 非200响应格式: { error: "..." }
  *
  * @param {Object} res - httpPost 返回的 { status, body }
- * @returns {{ attestationQuote: string, data: Object }|null} 解析后的业务数据，非200返回 null
+ * @returns {{ attestation: Object|null, data: Object }|null} 解析后的业务数据，非200返回 null
  */
 function parseAttestationResponse(res) {
   if (res.status !== 200) return null;
   if (typeof res.body !== 'object' || typeof res.body.data !== 'string') return null;
   try {
     return {
-      attestationQuote: res.body.attestationQuote || '',
+      attestation: res.body.attestation || null,
       data: JSON.parse(res.body.data),
     };
   } catch {
@@ -655,7 +656,7 @@ async function testEnclaveInfo() {
   const res = await httpPost('/api/enclave/info', {});
   assert(res.status === 200, 'enclave/info returns 200');
   assert(typeof res.body.data === 'string', 'enclave/info data is string');
-  assert(typeof res.body.attestationQuote === 'string', 'enclave/info has attestationQuote');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'enclave/info has PQC attestation');
   const parsed = parseAttestationResponse(res);
   assert(parsed && parsed.data, 'enclave/info has runtimeParams');
 }
@@ -669,7 +670,7 @@ async function testPasskeyRegisterChallenge() {
   assert(parsed !== null, 'register/challenge has valid attestation response');
   assert(parsed && parsed.data && parsed.data.challenge, 'register/challenge has challenge');
   assert(parsed && parsed.data && parsed.data.userId, 'register/challenge has userId');
-  assert(typeof res.body.attestationQuote === 'string', 'register/challenge has attestationQuote');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'register/challenge has PQC attestation');
 
   if (parsed && parsed.data) {
     state.userId = parsed.data.userId;
@@ -1050,7 +1051,7 @@ async function testTxSign() {
   assert(parsed && parsed.data && parsed.data.success === true, 'tx/sign success=true');
   assert(parsed && parsed.data && parsed.data.signedTransaction, 'tx/sign has signedTransaction');
   assert(parsed && parsed.data && parsed.data.txHash, 'tx/sign has txHash');
-  assert(typeof res.body.attestationQuote === 'string', 'tx/sign has attestationQuote');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'tx/sign has PQC attestation');
   console.log(`  [info] tx/sign success: txHash=${parsed?.data?.txHash}`);
 }
 
@@ -1299,13 +1300,15 @@ async function testKeyImportInit() {
   assert(res.status === 200, 'key/import/init ECDH returns 200');
   const parsed = parseAttestationResponse(res);
   assert(parsed && parsed.data && parsed.data.sessionId, 'key/import/init ECDH has sessionId');
-  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/import/init ECDH has enclavePublicKey');
-  assert(parsed && parsed.data && parsed.data.keyType === 'ecdh', 'key/import/init ECDH keyType=ecdh');
-  assert(typeof res.body.attestationQuote === 'string', 'key/import/init ECDH has attestationQuote');
+  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/import/init hybrid has enclavePublicKey');
+  assert(parsed && parsed.data && parsed.data.enclaveKemPublicKey, 'key/import/init hybrid has enclaveKemPublicKey');
+  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/import/init hybrid keyType=hybrid');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'key/import/init ECDH has PQC attestation');
 
   if (parsed && parsed.data) {
     state.importSessionId = parsed.data.sessionId;
     state.importEnclavePublicKey = parsed.data.enclavePublicKey;
+    state.importEnclaveKemPublicKey = parsed.data.enclaveKemPublicKey;
   }
 }
 
@@ -1315,12 +1318,16 @@ async function testKeyImportComplete() {
     skip('key/import/complete ECDH', 'no sessionId'); return;
   }
 
-  // ECDH 加密
+  // 混合加密：ECDH 原始秘密 ‖ ML-KEM 封装秘密 → HKDF-SHA256（与 enclave 同口径）
   const ecdhClient = crypto.createECDH('prime256v1');
   ecdhClient.generateKeys();
   const peerPublicKey = ecdhClient.getPublicKey('hex');
-  const sharedSecret = ecdhClient.computeSecret(Buffer.from(state.importEnclavePublicKey, 'hex'));
-  const aesKey = crypto.createHash('sha256').update(sharedSecret).digest();
+  const rawEcdhSecret = ecdhClient.computeSecret(Buffer.from(state.importEnclavePublicKey, 'hex'));
+  const enc = ml_kem768.encapsulate(Buffer.from(state.importEnclaveKemPublicKey, 'hex'));
+  const kemCiphertext = Buffer.from(enc.cipherText).toString('hex');
+  const aesKey = Buffer.from(crypto.hkdfSync('sha256',
+    Buffer.concat([rawEcdhSecret, Buffer.from(enc.sharedSecret)]),
+    Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
   const testPrivateKey = '0x' + crypto.randomBytes(32).toString('hex');
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
@@ -1363,6 +1370,7 @@ async function testKeyImportComplete() {
     userId: state.userId,
     sessionId: state.importSessionId,
     peerPublicKey,
+    kemCiphertext,
     encryptedData,
     walletId,
     chains,
@@ -1425,7 +1433,7 @@ async function testKeyImportInitRSA() {
   assert(parsed && parsed.data && parsed.data.encryptedAESKey, 'key/import/init RSA has encryptedAESKey');
   assert(parsed && parsed.data && parsed.data.keyType === 'rsa-2048', 'key/import/init RSA keyType=rsa-2048');
   assert(parsed && parsed.data && !parsed.data.enclavePublicKey, 'key/import/init RSA has no enclavePublicKey');
-  assert(typeof res.body.attestationQuote === 'string', 'key/import/init RSA has attestationQuote');
+  assert(res.body.attestation && typeof res.body.attestation.signature === 'string', 'key/import/init RSA has PQC attestation');
 
   if (parsed && parsed.data) {
     state.rsaImportSessionId = parsed.data.sessionId;
@@ -1541,11 +1549,12 @@ async function testKeyImportInitUserSide() {
   const parsed = parseAttestationResponse(res);
   assert(parsed && parsed.data && parsed.data.sessionId, 'key/import/init user-side has sessionId');
   assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/import/init user-side has enclavePublicKey');
-  assert(parsed && parsed.data && parsed.data.keyType === 'ecdh', 'key/import/init user-side keyType=ecdh');
+  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/import/init user-side keyType=hybrid');
 
   if (parsed && parsed.data) {
     state.userSideImportSessionId = parsed.data.sessionId;
     state.userSideEnclavePublicKey = parsed.data.enclavePublicKey;
+    state.userSideEnclaveKemPublicKey = parsed.data.enclaveKemPublicKey;
     console.log(`  [info] user-side import sessionId=${state.userSideImportSessionId}`);
   }
 
@@ -1588,12 +1597,16 @@ async function testKeyImportCompleteUserSide() {
     return;
   }
 
-  // 客户端用 ECDH 共享密钥加密私钥
+  // 客户端用混合共享密钥（ECDH ‖ ML-KEM → HKDF）加密私钥
   const ecdhClient = crypto.createECDH('prime256v1');
   ecdhClient.generateKeys();
   const peerPublicKey = ecdhClient.getPublicKey('hex');
-  const sharedSecret = ecdhClient.computeSecret(Buffer.from(state.userSideEnclavePublicKey, 'hex'));
-  const aesKey = crypto.createHash('sha256').update(sharedSecret).digest();
+  const rawEcdhSecret = ecdhClient.computeSecret(Buffer.from(state.userSideEnclavePublicKey, 'hex'));
+  const enc = ml_kem768.encapsulate(Buffer.from(state.userSideEnclaveKemPublicKey, 'hex'));
+  const kemCiphertext = Buffer.from(enc.cipherText).toString('hex');
+  const aesKey = Buffer.from(crypto.hkdfSync('sha256',
+    Buffer.concat([rawEcdhSecret, Buffer.from(enc.sharedSecret)]),
+    Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
 
   const testPrivateKey = '0x' + crypto.randomBytes(32).toString('hex');
   const iv = crypto.randomBytes(12);
@@ -1638,6 +1651,7 @@ async function testKeyImportCompleteUserSide() {
     userId: state.userId,
     sessionId: state.userSideImportSessionId,
     peerPublicKey,
+    kemCiphertext,
     encryptedData,
     walletId,
     chains,
@@ -1790,11 +1804,14 @@ async function testKeyExportInit() {
     }
   }
 
-  // ECDH init：客户端传 peerPublicKey，SGX 生成 ECDH 密钥对算出共享密钥加密数据，返回 enclavePublicKey + encryptedData
+  // 混合 init：客户端传 peerPublicKey + peerKemPublicKey，SGX 以 ECDH+ML-KEM 合并秘密加密数据
   const ecdhKeyPair = crypto.createECDH('prime256v1');
   ecdhKeyPair.generateKeys();
   state.ecdhClientKeyPair = ecdhKeyPair;
   const peerPublicKey = ecdhKeyPair.getPublicKey('hex');
+  const clientKem = ml_kem768.keygen();
+  state.clientKemSecretKey = clientKem.secretKey;
+  const peerKemPublicKey = Buffer.from(clientKem.publicKey).toString('hex');
 
   // 构造 exportInfo 数组：
   //   - 第一个钱包：指定 address（只导出该地址对应的逻辑钱包）
@@ -1825,6 +1842,7 @@ async function testKeyExportInit() {
     userId: state.userId,
     exportInfo,
     peerPublicKey,
+    peerKemPublicKey,
   });
 
   // 计算 intentHash = SHA256(rawChallenge + userIntentJson)，用 intentHash 签名
@@ -1840,12 +1858,14 @@ async function testKeyExportInit() {
     userIntentJson: keyExportIntentJson,
     exportInfo,
     peerPublicKey,
+    peerKemPublicKey,
   });
   const res = await httpPost('/api/key/export/init', body);
-  assert(res.status === 200, 'key/export/init ECDH returns 200');
+  assert(res.status === 200, 'key/export/init hybrid returns 200');
   const parsed = parseAttestationResponse(res);
-  assert(parsed && parsed.data && parsed.data.keyType === 'ecdh', 'key/export/init ECDH keyType=ecdh');
-  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/export/init ECDH has enclavePublicKey');
+  assert(parsed && parsed.data && parsed.data.keyType === 'hybrid', 'key/export/init hybrid keyType=hybrid');
+  assert(parsed && parsed.data && parsed.data.enclavePublicKey, 'key/export/init hybrid has enclavePublicKey');
+  assert(parsed && parsed.data && parsed.data.kemCiphertext, 'key/export/init hybrid has kemCiphertext');
   assert(parsed && parsed.data && parsed.data.encryptedData, 'key/export/init ECDH has encryptedData');
   assert(parsed && parsed.data && !parsed.data.encryptedAESKey, 'key/export/init ECDH has NO encryptedAESKey');
 
@@ -1859,8 +1879,11 @@ async function testKeyExportInit() {
   // 新格式：{ userId, wallets: [{ userId, walletId, wallets: [{ walletType, mnemonic, keys: [...] }] }] }
   if (parsed && parsed.data && parsed.data.encryptedData && parsed.data.enclavePublicKey) {
     try {
-      const sharedKey = ecdhKeyPair.computeSecret(Buffer.from(parsed.data.enclavePublicKey, 'hex'));
-      const aesKey = crypto.createHash('sha256').update(sharedKey).digest();
+      const rawEcdhSecret = ecdhKeyPair.computeSecret(Buffer.from(parsed.data.enclavePublicKey, 'hex'));
+      const kemSecret = ml_kem768.decapsulate(Buffer.from(parsed.data.kemCiphertext, 'hex'), state.clientKemSecretKey);
+      const aesKey = Buffer.from(crypto.hkdfSync('sha256',
+        Buffer.concat([rawEcdhSecret, Buffer.from(kemSecret)]),
+        Buffer.from('SGXW-HYBRID-KEY-v1', 'utf8'), Buffer.alloc(0), 32));
 
       const ed = parsed.data.encryptedData;
       const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, Buffer.from(ed.iv, 'hex'));

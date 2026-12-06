@@ -51,6 +51,7 @@
 import express from 'express';
 import crypto from 'crypto';
 import { getAttestationQuote } from './modules/remote-attestation/index.js';
+import { attestationBoundHash } from './modules/pqc/pqc-identity.js';
 import { classifyCoordinationError } from './sync/sync-adapter.js';
 
 /**
@@ -222,7 +223,9 @@ function createWriteProxyMiddleware(syncManager) {
  * @param {import('./sync/sync-manager.js').SyncManager|null} [syncManager] - 同步管理器（2PC 用）
  * @returns {express.Application}
  */
-export function createApp(handlers, accountFreezeManager, syncManager = null) {
+export function createApp(handlers, accountFreezeManager, syncManager = null, pqcIdentity = null) {
+  // 路由统一经 W 注册：把 PQC 身份服务带进 wrap 的应答信封逻辑
+  const W = (fn, fm, sm, gp, opts = {}) => wrap(fn, fm, sm, gp, { ...opts, pqcIdentity });
   const app = express();
 
   // JSON body parsing
@@ -235,87 +238,87 @@ export function createApp(handlers, accountFreezeManager, syncManager = null) {
 
   // 统一挑战值接口（支持所有 purpose）
   // allowPurposeRegister: 冻结账户可通过 purpose=register 获取挑战值以重新注册 Passkey
-  app.post('/api/challenge', wrap(req => handlers.challengeHandler.handleChallenge(req.body), accountFreezeManager, syncManager, req => req.path, { allowPurposeRegister: true }));
+  app.post('/api/challenge', W(req => handlers.challengeHandler.handleChallenge(req.body), accountFreezeManager, syncManager, req => req.path, { allowPurposeRegister: true }));
 
   // Passkey 注册
   // 注册接口本身即争议/恢复处理入口，豁免包装层冻结检查：
   // 冻结替换、场景A 首绑冻结、Owner 恢复的状态归一化全部由 handler 内部规则处理，
   // 包装层不得以冻结为由拦截（否则 Owner 恢复在到期未解冻等状态下到不了 handler）
-  app.post('/api/passkey/register/complete', wrap(req => handlers.registerHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path, { exemptFromFreezeCheck: true }));
+  app.post('/api/passkey/register/complete', W(req => handlers.registerHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path, { exemptFromFreezeCheck: true }));
 
   // Passkey 删除
-  app.post('/api/passkey/delete', wrap(req => handlers.walletCrudHandler.handleDeletePasskey(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/passkey/delete', W(req => handlers.walletCrudHandler.handleDeletePasskey(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // Passkey 列表（读操作，不需要 2PC）
-  app.post('/api/passkey/list', wrap(req => handlers.passkeyListHandler.handleList(req.body), accountFreezeManager, null, null, req => req.path));
+  app.post('/api/passkey/list', W(req => handlers.passkeyListHandler.handleList(req.body), accountFreezeManager, null, null, req => req.path));
 
   // 钱包 CRUD
-  app.post('/api/wallet/create', wrap(req => handlers.walletCrudHandler.handleCreate(req.body), accountFreezeManager, syncManager, req => req.path));
-  app.post('/api/wallet/list', wrap(req => handlers.walletCrudHandler.handleList(req.body), accountFreezeManager, null, null, req => req.path));
-  app.post('/api/wallet/get', wrap(req => handlers.walletGetHandler.handleGet(req.body), accountFreezeManager, null, null, req => req.path));
-  app.post('/api/wallet/delete', wrap(req => handlers.walletCrudHandler.handleDelete(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/wallet/create', W(req => handlers.walletCrudHandler.handleCreate(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/wallet/list', W(req => handlers.walletCrudHandler.handleList(req.body), accountFreezeManager, null, null, req => req.path));
+  app.post('/api/wallet/get', W(req => handlers.walletGetHandler.handleGet(req.body), accountFreezeManager, null, null, req => req.path));
+  app.post('/api/wallet/delete', W(req => handlers.walletCrudHandler.handleDelete(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 单个逻辑钱包删除
-  app.post('/api/wallet/entry/delete', wrap(req => handlers.walletEntryDeleteHandler.handleDelete(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/wallet/entry/delete', W(req => handlers.walletEntryDeleteHandler.handleDelete(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 授权状态查询（读操作）
-  app.post('/api/auth/status', wrap(req => handlers.authStatusHandler.handleGetStatus(req.body), accountFreezeManager, null, null, req => req.path));
+  app.post('/api/auth/status', W(req => handlers.authStatusHandler.handleGetStatus(req.body), accountFreezeManager, null, null, req => req.path));
 
   // 授权撤销（平台转发用户撤销请求，SGX 验证用户签名后本地落库；写操作，走 2PC）
-  app.post('/api/auth/revoke', wrap(req => handlers.authRevocationHandler.handleRevoke(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/auth/revoke', W(req => handlers.authRevocationHandler.handleRevoke(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 本地撤销记录查询（公开接口：无需平台签名或 Passkey，不受账户冻结影响，只读本地表）
-  app.post('/api/auth/revocation/query', wrap(req => handlers.authRevocationHandler.handleQuery(req.body), null, null, null, req => req.path));
+  app.post('/api/auth/revocation/query', W(req => handlers.authRevocationHandler.handleQuery(req.body), null, null, null, req => req.path));
 
   // 应急授权执行日志查询（公开接口：无需鉴权，只读同步副本，支持分页与过滤）
-  app.post('/api/emergency/execution-log/query', wrap(req => handlers.emergencyLogQueryHandler.handleQuery(req.body), null, null, null, req => req.path));
+  app.post('/api/emergency/execution-log/query', W(req => handlers.emergencyLogQueryHandler.handleQuery(req.body), null, null, null, req => req.path));
 
   // 交易签名
-  app.post('/api/tx/sign', wrap(req => handlers.txSigningHandler.handleSigningRequest(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/tx/sign', W(req => handlers.txSigningHandler.handleSigningRequest(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 密钥导入（支持私钥 + 助记词）
-  app.post('/api/key/import/init', wrap(req => handlers.keyImportHandler.handleInit(req.body), accountFreezeManager, syncManager, req => req.path));
-  app.post('/api/key/import/complete', wrap(req => handlers.keyImportHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/key/import/init', W(req => handlers.keyImportHandler.handleInit(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/key/import/complete', W(req => handlers.keyImportHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 密钥导出（原状导出：助记词钱包导出助记词+所有链地址，纯私钥钱包导出单个私钥+地址）
-  app.post('/api/key/export/init', wrap(req => handlers.exportFlowHandler.handleInit(req.body), accountFreezeManager, syncManager, req => req.path));
-  app.post('/api/key/export/complete', wrap(req => handlers.exportFlowHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/key/export/init', W(req => handlers.exportFlowHandler.handleInit(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/key/export/complete', W(req => handlers.exportFlowHandler.handleComplete(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // 取证查询（统一平台签名，payload 区分平台/用户发起）
   // 取证路由传入 syncManager：普通取证仍是本地读（needs2PC 为假时 wrap 不碰
   // syncManager）；带应急授权的取证按写请求处理，在 leader 的手动事务内执行
-  app.post('/api/evidence/get', wrap(req => handlers.evidenceQueryHandler.handleGetRecord(req.body), accountFreezeManager, syncManager, req => req.path));
-  app.post('/api/evidence/list', wrap(req => handlers.evidenceQueryHandler.handleListRecords(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/evidence/get', W(req => handlers.evidenceQueryHandler.handleGetRecord(req.body), accountFreezeManager, syncManager, req => req.path));
+  app.post('/api/evidence/list', W(req => handlers.evidenceQueryHandler.handleListRecords(req.body), accountFreezeManager, syncManager, req => req.path));
 
   // Enclave 信息（无需鉴权，不受冻结影响）
-  app.post('/api/enclave/info', wrap(req => handlers.enclaveInfoHandler.handleGetInfo(req.body), null, null, null, req => req.path));
+  app.post('/api/enclave/info', W(req => handlers.enclaveInfoHandler.handleGetInfo(req.body), null, null, null, req => req.path));
 
   // 管理员用户ID列表查询（平台签名，不受冻结影响）
-  app.post('/api/admin/userId/list', wrap(req => handlers.walletListForPlatformHandler.handleListAll(req.body), null, null, null, req => req.path));
+  app.post('/api/admin/userId/list', W(req => handlers.walletListForPlatformHandler.handleListAll(req.body), null, null, null, req => req.path));
 
   // 平台账本（站内资产）：账本授权与冻结自成体系，包装层不做 C 端账户冻结检查（accountFreezeManager 传 null）
-  app.post('/api/ledger/create', wrap(req => handlers.ledgerHandler.handleCreate(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/deposit-address/get-or-create', wrap(req => handlers.ledgerHandler.handleGetOrCreateDepositAddress(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/deposit/observe', wrap(req => handlers.ledgerHandler.handleObserveDeposit(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/deposit/claim', wrap(req => handlers.ledgerHandler.handleClaimDeposit(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/transfer', wrap(req => handlers.ledgerHandler.handleTransfer(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/freeze', wrap(req => handlers.ledgerHandler.handleFreeze(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/unfreeze', wrap(req => handlers.ledgerHandler.handleUnfreeze(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/withdraw/request', wrap(req => handlers.ledgerHandler.handleWithdrawRequest(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/withdraw/payout', wrap(req => handlers.ledgerHandler.handleWithdrawPayout(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/withdraw/refresh', wrap(req => handlers.ledgerHandler.handleWithdrawRefresh(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/withdraw/cancel', wrap(req => handlers.ledgerHandler.handleWithdrawCancel(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/convert/to-chain', wrap(req => handlers.ledgerHandler.handleConvertToChain(req.body), null, syncManager, req => req.path));
-  app.post('/api/ledger/get', wrap(req => handlers.ledgerHandler.handleGet(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/list', wrap(req => handlers.ledgerHandler.handleList(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/balance', wrap(req => handlers.ledgerHandler.handleBalance(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/balances', wrap(req => handlers.ledgerHandler.handleBalances(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/entries', wrap(req => handlers.ledgerHandler.handleEntries(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/liabilities', wrap(req => handlers.ledgerHandler.handleLiabilities(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/deposits', wrap(req => handlers.ledgerHandler.handleDeposits(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/deposit-addresses', wrap(req => handlers.ledgerHandler.handleDepositAddresses(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/withdrawals', wrap(req => handlers.ledgerHandler.handleWithdrawals(req.body), null, null, null, req => req.path));
-  app.post('/api/ledger/freezes', wrap(req => handlers.ledgerHandler.handleFreezes(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/create', W(req => handlers.ledgerHandler.handleCreate(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/deposit-address/get-or-create', W(req => handlers.ledgerHandler.handleGetOrCreateDepositAddress(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/deposit/observe', W(req => handlers.ledgerHandler.handleObserveDeposit(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/deposit/claim', W(req => handlers.ledgerHandler.handleClaimDeposit(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/transfer', W(req => handlers.ledgerHandler.handleTransfer(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/freeze', W(req => handlers.ledgerHandler.handleFreeze(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/unfreeze', W(req => handlers.ledgerHandler.handleUnfreeze(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/withdraw/request', W(req => handlers.ledgerHandler.handleWithdrawRequest(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/withdraw/payout', W(req => handlers.ledgerHandler.handleWithdrawPayout(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/withdraw/refresh', W(req => handlers.ledgerHandler.handleWithdrawRefresh(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/withdraw/cancel', W(req => handlers.ledgerHandler.handleWithdrawCancel(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/convert/to-chain', W(req => handlers.ledgerHandler.handleConvertToChain(req.body), null, syncManager, req => req.path));
+  app.post('/api/ledger/get', W(req => handlers.ledgerHandler.handleGet(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/list', W(req => handlers.ledgerHandler.handleList(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/balance', W(req => handlers.ledgerHandler.handleBalance(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/balances', W(req => handlers.ledgerHandler.handleBalances(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/entries', W(req => handlers.ledgerHandler.handleEntries(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/liabilities', W(req => handlers.ledgerHandler.handleLiabilities(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/deposits', W(req => handlers.ledgerHandler.handleDeposits(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/deposit-addresses', W(req => handlers.ledgerHandler.handleDepositAddresses(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/withdrawals', W(req => handlers.ledgerHandler.handleWithdrawals(req.body), null, null, null, req => req.path));
+  app.post('/api/ledger/freezes', W(req => handlers.ledgerHandler.handleFreezes(req.body), null, null, null, req => req.path));
 
   return app;
 }
@@ -332,10 +335,12 @@ export function createApp(handlers, accountFreezeManager, syncManager = null) {
  *     - 开启手动事务 → 执行 handler → 等待 Follower 确认 → COMMIT/ROLLBACK
  *
  * 成功（200）响应格式：
- *   { attestationQuote: "hex...", data: "JSON序列化字符串" }
+ *   { attestation: <PQC 声明>, data: "JSON序列化字符串" }
  *   - data 是 handler 返回值的 JSON.stringify 结果，客户端需自行反序列化
- *   - attestationQuote 是对 data 计算 SHA256 后注入 user_report_data 获取的 SGX quote
- *   - 非 SGX 环境下 attestationQuote 为空字符串
+ *   - attestation 是 enclave 以 PQC 身份钥匙对（度量组 + SHA256(data)）的
+ *     签名声明：验证方验签后，再以合约上生效状态的身份登记比对度量与
+ *     公钥，才确认应答确出自登记在册的 enclave 代码
+ *   - 未注入 PQC 身份服务时（独立测试等）退回 { attestationQuote, data }
  *
  * 异常响应（非 200）：
  *   { error: "错误消息" }
@@ -503,9 +508,15 @@ function wrap(fn, accountFreezeManager, syncManager, getPath, options = {}) {
 
       // 将 handler 返回值序列化为 JSON 字符串
       const data = JSON.stringify(result);
-      // 对 data 计算 SHA256 → 注入 user_report_data → 获取 SGX quote
-      const attestationQuote = getAttestationQuote(data);
-      const envelope = { attestationQuote, data };
+      // 应答证明：PQC 声明绑定 SHA256(data)（度量组 + 公钥 + 签名，验证方
+      // 再以合约生效登记比对）；未注入 PQC 身份服务时退回旧 quote 信封
+      let envelope;
+      if (options.pqcIdentity) {
+        const attestation = options.pqcIdentity.createDeclaration(attestationBoundHash(data));
+        envelope = { attestation, data };
+      } else {
+        envelope = { attestationQuote: getAttestationQuote(data), data };
+      }
       if (proxiedSyncEntries) envelope.syncEntries = proxiedSyncEntries;
       return res.json(envelope);
     } catch (err) {
