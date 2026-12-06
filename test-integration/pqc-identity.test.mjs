@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { PqcIdentity, verifyIdentityInfo, verifyDeclaration, attestationBoundHash } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
+import { createHash } from 'crypto';
+import { PqcIdentity, verifyIdentityInfo, verifyDeclaration, attestationBoundHash, buildIdentityPayload } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
 
 const MEASUREMENT = {
   mrenclave: 'aa'.repeat(32),
@@ -67,4 +68,45 @@ test('without SGX measurements the info still signs and verifies (fields null)',
   const info = id.getIdentityInfo();
   assert.equal(info.mrenclave, null);
   assert.equal(verifyIdentityInfo(info), true);
+});
+
+// 按真实 Quote 布局（48 字节头 + 384 字节报告体）造一份绑定给定签名原文的 Quote
+function fakeQuoteProvider(measurement) {
+  return (payload) => {
+    const quote = Buffer.alloc(48 + 384 + 4);
+    const body = quote.subarray(48, 48 + 384);
+    Buffer.from(measurement.mrenclave, 'hex').copy(body, 64);
+    Buffer.from(measurement.mrsigner, 'hex').copy(body, 128);
+    body.writeUInt16LE(measurement.isvprodid, 256);
+    body.writeUInt16LE(measurement.isvsvn, 258);
+    createHash('sha256').update(payload).digest().copy(body, 320);
+    return quote.toString('hex');
+  };
+}
+
+test('identity info carries the SGX quote as data: REPORTDATA binds the signed payload; without SGX the field is null', () => {
+  const id = new PqcIdentity({
+    connectionManager: { db: new Database(':memory:') },
+    measurementProvider: () => MEASUREMENT,
+    quoteProvider: fakeQuoteProvider(MEASUREMENT),
+  });
+  const info = id.getIdentityInfo();
+  assert.ok(info.attestationQuote, 'quote attached as data');
+  // 数据自带的绑定：报告体 REPORTDATA 应等于身份签名原文的 SHA256——
+  // 验不验、怎么验是接收方自己的事，这里只断言数据本身带没带对。
+  const body = Buffer.from(info.attestationQuote, 'hex').subarray(48, 48 + 384);
+  assert.equal(
+    body.subarray(320, 352).toString('hex'),
+    createHash('sha256').update(buildIdentityPayload(info)).digest('hex')
+  );
+  assert.equal(body.subarray(64, 96).toString('hex'), MEASUREMENT.mrenclave);
+
+  const bare = new PqcIdentity({
+    connectionManager: { db: new Database(':memory:') },
+    measurementProvider: () => MEASUREMENT,
+    quoteProvider: () => '',
+  });
+  const bareInfo = bare.getIdentityInfo();
+  assert.equal(bareInfo.attestationQuote, null);
+  assert.equal(verifyIdentityInfo(bareInfo), true);
 });
