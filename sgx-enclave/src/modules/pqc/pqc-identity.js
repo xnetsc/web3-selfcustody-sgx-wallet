@@ -96,6 +96,28 @@ export function verifyKemCiphertext(publicKeyHex, signed, signatureHex) {
   return verifyPayload(publicKeyHex, buildKemCiphertextPayload(signed), signatureHex);
 }
 
+const KEM_PUBKEY_DOMAIN = 'SGXW-RATLS-KEMPUB-v1';
+
+/**
+ * KEM 公钥签名载荷：证书里嵌的声明只绑证书公钥（与原 Quote 同位），
+ * 绑不住每连接现生成的 KEM 公钥；连接级绑定由这份签名补上——身份
+ * 钥匙签「本连接 KEM 公钥 + 双方证书公钥哈希」。
+ */
+export function buildKemPublicKeyPayload({ kemPublicKey, ownCertPubKeyHash, peerCertPubKeyHash }) {
+  const lines = [
+    KEM_PUBKEY_DOMAIN,
+    ownCertPubKeyHash ?? '',
+    peerCertPubKeyHash ?? '',
+    kemPublicKey ?? '',
+  ];
+  return Buffer.from(lines.join('\n'), 'utf8');
+}
+
+export function verifyKemPublicKey(publicKeyHex, signed, signatureHex) {
+  if (!signed || typeof signed !== 'object') return false;
+  return verifyPayload(publicKeyHex, buildKemPublicKeyPayload(signed), signatureHex);
+}
+
 function signPayload(secretKey, payload) {
   return hex(ml_dsa65.sign(payload, secretKey));
 }
@@ -300,5 +322,16 @@ export class PqcIdentity {
   signKemCiphertext(signed) {
     this.ensureKey();
     return signPayload(this._secretKey, buildKemCiphertextPayload(signed));
+  }
+
+  /**
+   * 对本连接的 KEM 公钥签名（证书内嵌声明模式下用）：接收方以已验
+   * 过的对端声明里的身份公钥验这份签名，才认这把 KEM 公钥。
+   * @param {{ kemPublicKey: string, ownCertPubKeyHash: string, peerCertPubKeyHash: string }} signed
+   * @returns {string} 签名 hex
+   */
+  signKemPublicKey(signed) {
+    this.ensureKey();
+    return signPayload(this._secretKey, buildKemPublicKeyPayload(signed));
   }
 }

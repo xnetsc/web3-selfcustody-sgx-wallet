@@ -95,9 +95,12 @@ RUN echo 'SUBSYSTEM=="sgx", KERNEL=="sgx_enclave", MODE="0666"' > /etc/udev/rule
     echo 'SUBSYSTEM=="sgx", KERNEL=="sgx_provision", MODE="0660", GROUP="sgx_prv"' >> /etc/udev/rules.d/91-sgx-aesm.rules
 
 # =================================================================
-# Install Node.js v20.18.0 (LTS)
+# Install Node.js v24.22.1 (LTS)
+# RA-TLS 的 PQC 证书（ML-DSA-65）与 TLS 1.3 混合密钥交换组
+# X25519MLKEM768 都要求 OpenSSL 3.5+，Node 20 自带的 3.0 不认，
+# 故运行时升到 Node 24。
 # =================================================================
-RUN curl -fsSL "https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz" \
+RUN curl -fsSL "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz" \
       | tar -xJ --strip-components=1 -C /usr/local \
     && node --version && npm --version
 

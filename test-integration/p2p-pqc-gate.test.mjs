@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SyncManager } from '../sgx-enclave/src/sync/sync-manager.js';
 import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
+import { generatePqcRatlsCertificate } from '../sgx-enclave/src/modules/pqc/ratls-cert.js';
 
 const require_fn = createRequire(import.meta.url);
 const Database = require_fn('../sgx-enclave/node_modules/better-sqlite3');
@@ -213,9 +214,9 @@ test('PQC gate: registration establishes a sealed ML-KEM session and pin-check c
 });
 
 test('TLS layer: the sync handshake negotiates the hybrid PQ group X25519MLKEM768 when the stack supports it', async () => {
-  const { createSecureContext } = await import('node:crypto');
+  const { createSecureContext } = await import('node:tls');
   let supported = true;
-  try { createSecureContext({ ecdhCurve: 'X25519MLKEM768:X25519:prime256v1' }); } catch { supported = false; }
+  try { createSecureContext({ ecdhCurve: 'X25519MLKEM768' }); } catch { supported = false; }
   if (!supported) return; // 旧运行时无此组：机密性由门内 ML-KEM 会话层保证，不在此断言
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
@@ -230,6 +231,129 @@ test('TLS layer: the sync handshake negotiates the hybrid PQ group X25519MLKEM76
     const wsB = [...b._peerWsMap.values()][0];
     const info = wsB._socket.getEphemeralKeyInfo();
     assert.equal(info.name, 'X25519MLKEM768');
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate: an ECC-only TLS peer is refused — no downgrade of the key exchange', async () => {
+  const { createHash, X509Certificate } = await import('node:crypto');
+  const { WebSocket } = require_fn('../sgx-enclave/node_modules/ws');
+  const { generateKemKeyPair } = await import('../sgx-enclave/src/modules/key-management/ecdh.js');
+  let supported = true;
+  try { createSecureContextProbe(); } catch { supported = false; }
+  function createSecureContextProbe() {
+    const { createSecureContext } = require_fn('node:tls');
+    createSecureContext({ ecdhCurve: 'X25519MLKEM768' });
+  }
+  if (!supported) return; // 旧运行时无混合组可拒，不在此断言
+
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makeNode({ which: 'A', port: 3407, peerUrls: [], registry, identity: idA });
+  // 冒充对端：证书齐全、声明真实有效（身份 B 已登记），但 TLS 只肯 X25519
+  const { certPem, keyPem } = await generateRaTlsCertificate({
+    produceQuote: async () => null,
+    subjectCommonName: 'SGX RA-TLS',
+    validityDays: 365,
+  });
+  const spki = new X509Certificate(certPem).publicKey.export({ type: 'spki', format: 'der' });
+  const certHash = createHash('sha256').update(spki).digest('hex');
+  const kem = generateKemKeyPair();
+  const bound = createHash('sha256').update(`${certHash}:${kem.kemPublicKey}`, 'utf8').digest('hex');
+  const declaration = idB.createDeclaration(bound);
+
+  let closed = false;
+  const ws = new WebSocket('wss://127.0.0.1:3407', {
+    cert: certPem, key: keyPem, rejectUnauthorized: false, ecdhCurve: 'X25519',
+  });
+  ws.on('open', () => {
+    ws.send(JSON.stringify({ type: 'pqc-attestation', declaration, kemPublicKey: kem.kemPublicKey }));
+  });
+  ws.on('close', () => { closed = true; });
+  ws.on('error', () => { closed = true; });
+  try {
+    await a.start();
+    await sleep(3500);
+    assert.equal(a._peerWsMap.size, 0); // 未注册：要么握手层无共同组直接失败，要么门内查到非混合组拒绝
+    assert.ok(closed, 'ECC-only connection did not survive');
+  } finally {
+    try { ws.close(); } catch {}
+    a.stop();
+  }
+});
+
+// ---------- 证书内嵌模式（PQC 证书） ----------
+
+async function makePqcCertNode({ which, port, peerUrls, registry, identity }) {
+  const { certPem, keyPem } = generatePqcRatlsCertificate({
+    makeDeclaration: (h) => identity.createDeclaration(h),
+  });
+  const certPath = path.join(os.tmpdir(), `pqc-gate-cert-${which}-${port}.pem`);
+  fs.writeFileSync(certPath, certPem);
+  return new SyncManager({
+    db: createDb(),
+    hlc: new HLC('pqc-gate-cert-' + which, () => ({ value: Date.now(), unit: 'ms' })),
+    peerUrls,
+    listenPort: port,
+    contractClient: registry,
+    pqcIdentity: identity,
+    getMinQuorum: () => 1,
+    raTlsOptions: { certPath, keyPem, allowNonRaTls: false },
+    verifier: null,
+  });
+}
+
+test('PQC gate (cert mode): both nodes with PQC certs register via embedded declarations', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makePqcCertNode({ which: 'A', port: 3411, peerUrls: [], registry, identity: idA });
+  const b = await makePqcCertNode({ which: 'B', port: 3412, peerUrls: ['wss://127.0.0.1:3411'], registry, identity: idB });
+  try {
+    assert.ok(a._ownEmbeddedDeclaration && b._ownEmbeddedDeclaration, 'both certs carry embedded declarations');
+    await a.start();
+    await b.start();
+    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
+    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
+    assert.ok(okA && okB, `both sides registered via cert mode (A=${okA}, B=${okB})`);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate (cert mode): no registration when the registry has no active entry', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, false);
+  const a = await makePqcCertNode({ which: 'A', port: 3413, peerUrls: [], registry, identity: idA });
+  const b = await makePqcCertNode({ which: 'B', port: 3414, peerUrls: ['wss://127.0.0.1:3413'], registry, identity: idB });
+  try {
+    await a.start();
+    await b.start();
+    await sleep(3500);
+    assert.equal(a._peerWsMap.size, 0);
+    assert.equal(b._peerWsMap.size, 0);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate (mixed certs): PQC cert node and ECDSA cert node fall back to message mode and register', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makePqcCertNode({ which: 'A', port: 3415, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3416, peerUrls: ['wss://127.0.0.1:3415'], registry, identity: idB });
+  try {
+    assert.ok(a._ownEmbeddedDeclaration, 'A has a PQC cert');
+    assert.equal(b._ownEmbeddedDeclaration, null, 'B has an ECDSA cert');
+    await a.start();
+    await b.start();
+    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
+    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
+    assert.ok(okA && okB, `mixed pair registered via message mode (A=${okA}, B=${okB})`);
   } finally {
     a.stop(); b.stop();
   }

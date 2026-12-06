@@ -25,11 +25,13 @@
  */
 
 import crypto from 'crypto';
+import fs from 'fs';
 
 import { LazyConnectionManager, DB_PATH, cleanExpiredSessions, cleanExpiredExportSessions } from './src/database/index.js';
 import { CertificateVerifier } from '@xnetx/sgx-ra-tls-verify';
 import { createContractClientFromEnv } from './src/modules/contract-client/index.js';
 import { PqcIdentity } from './src/modules/pqc/pqc-identity.js';
+import { generatePqcRatlsCertificate, isPqcRatlsSupported } from './src/modules/pqc/ratls-cert.js';
 import { ContractPinStore } from './src/modules/contract-client/contract-pin-store.js';
 import { SyncManager } from './src/sync/sync-manager.js';
 import { createEngineFacade, shouldExecuteInternalWrite, withLocalFallback } from './src/sync/sync-adapter.js';
@@ -255,8 +257,31 @@ async function main() {
     raTlsOptions: raTlsOpts,
   });
 
+  // PQC 身份（ML-DSA-65）：本实例的长期身份钥匙，首运行生成、落本地库。
+  // 须在 trapRawDatabases() 之前构造（构造时提取原始执行函数自持）。
+  const pqcIdentity = new PqcIdentity({ connectionManager });
+  pqcIdentity.ensureKey();
+  console.log('[SGX Enclave] PQC identity ready');
+
   // RA-TLS: certificate on disk (public), private key in memory (from gramine-launcher.js)
   const ratlsCertPath = process.env.RATLS_CERT_PATH;
+  // PQC 证书：运行时 TLS 栈支持 ML-DSA 证书时，把启动器生成的 ECDSA
+  // 证书换成 ML-DSA-65 证书——声明由身份钥匙现签、绑这张证书的公钥
+  // 哈希，嵌进证书里原 Quote 所在的扩展位；证书文件仍写回同一路径，
+  // 私钥换成内存中的 ML-DSA 钥匙。运行时不支持时保留启动器证书，
+  // 声明门回落声明随消息发的模式（见 SyncManager 声明门）。
+  if (ratlsCertPath && isPqcRatlsSupported()) {
+    try {
+      const pqcCert = generatePqcRatlsCertificate({
+        makeDeclaration: (spkiHash) => pqcIdentity.createDeclaration(spkiHash),
+      });
+      fs.writeFileSync(ratlsCertPath, pqcCert.certPem);
+      global.__ratlsPrivateKeyPem = pqcCert.keyPem;
+      console.log('[SGX Enclave] RA-TLS: PQC certificate (ML-DSA-65, declaration embedded)');
+    } catch (err) {
+      console.error('[SGX Enclave] Failed to generate PQC RA-TLS certificate, keeping launcher certificate:', err.message);
+    }
+  }
   const ratlsKeyPem = global.__ratlsPrivateKeyPem || null;
   const raTlsOptions = (ratlsCertPath && ratlsKeyPem) ? {
     certPath: ratlsCertPath,
@@ -268,12 +293,6 @@ async function main() {
   } else {
     console.warn('[SGX Enclave] RA-TLS: not available (missing cert path or in-memory key)');
   }
-
-  // PQC 身份（ML-DSA-65）：本实例的长期身份钥匙，首运行生成、落本地库。
-  // 须在 trapRawDatabases() 之前构造（构造时提取原始执行函数自持）。
-  const pqcIdentity = new PqcIdentity({ connectionManager });
-  pqcIdentity.ensureKey();
-  console.log('[SGX Enclave] PQC identity ready');
 
   syncManager = new SyncManager({
     db: connectionManager.getDatabase(),
