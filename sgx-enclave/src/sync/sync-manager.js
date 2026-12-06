@@ -15,10 +15,14 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { createRequire } from 'module';
 import { createHash, X509Certificate } from 'crypto';
+import { createSecureContext } from 'node:tls';
 import { SyncEngine } from '@xnetx/raft-hlc-sync';
 import { createSQLiteAdapter, registerBusinessTables, ensureEntriesAppliedLocally } from './sync-adapter.js';
 import { getMonotonicNow, getMonotonicMs } from '../utils/monotonic-clock.js';
 import { verifyDeclarationWithRegistry } from '../modules/pqc/declaration-verifier.js';
+import { verifyKemCiphertext } from '../modules/pqc/pqc-identity.js';
+import { deriveRatlsSession, sealMessage, openMessage } from '../modules/pqc/ratls-session.js';
+import { generateKemKeyPair, encapsulateKem, decapsulateKem } from '../modules/key-management/ecdh.js';
 
 const require_fn = createRequire(import.meta.url);
 const os = require_fn('os');
@@ -44,7 +48,26 @@ function certPublicKeyHash(certPemOrDer) {
     return createHash('sha256').update(spki).digest('hex');
 }
 
+/** 声明门绑定哈希：证书公钥哈希与本连接 KEM 公钥一并进声明绑定——声明被搬走、或 KEM 公钥被替换，都对不上 */
+function declarationBoundHash(certPubKeyHashHex, kemPublicKeyHex) {
+    return createHash('sha256').update(`${certPubKeyHashHex}:${kemPublicKeyHex}`, 'utf8').digest('hex');
+}
+
 const ATTESTATION_GATE_TIMEOUT_MS = 15000;
+
+// TLS 1.3 密钥交换优先用混合后量子组 X25519MLKEM768（TLS 标准机制，
+// OpenSSL 3.5+ / Node 24+ 才有；旧运行时整表会被拒，故启动时探测一
+// 次，不支持就不设置——此时通道机密性由声明门内的 ML-KEM 会话层
+// 保证（见 ratls-session.js），两条路任一成立即是 PQC 密钥交换）。
+const PQ_TLS_GROUPS = 'X25519MLKEM768:X25519:prime256v1';
+const PQ_TLS_SUPPORTED = (() => {
+    try {
+        createSecureContext({ ecdhCurve: PQ_TLS_GROUPS });
+        return true;
+    } catch {
+        return false;
+    }
+})();
 
 const DEFAULT_LISTEN_PORT = 3307;
 const DEFAULT_NUM_SHARDS = 16;
@@ -139,10 +162,13 @@ export class SyncManager {
         // PQC 声明门：只要本节点持有 PQC 身份，RA-TLS 连接上的注册前
         // 身份验证就必走 PQC 声明（见 _tryPeerAttestation），与
         // allowNonRaTls 无关——有 PQC 时它在 RA-TLS 里不是可选的：
-        // 对端在连接建立后第一时间发来声明（绑定其证书公钥哈希），本端
-        // 验签并以合约生效登记比对度量与公钥，通过才完成注册。证书本身
-        // 只作传输层加密与声明绑定对象，不再验其中的 Quote；没有 PQC
-        // 身份时才走原 Quote 验证。
+        // 对端在连接建立后第一时间发来声明（绑定其证书公钥哈希与本
+        // 连接的 ML-KEM 公钥），本端验签并以合约生效登记比对度量与
+        // 公钥；声明验过的同时在门内用 ML-KEM 互换共享秘密（密文由
+        // 身份钥匙签名），派生出本连接的密封会话密钥，注册后的同步
+        // 消息全部密封传输——认证与机密性都走 PQC，不依赖 TLS 标准
+        // 是否支持：证书与 TLS 握手只作传输通道与声明绑定对象，不再
+        // 验其中的 Quote；没有 PQC 身份时才走原 Quote 验证。
         // 门武装不起来（缺合约客户端查不了登记、证书公钥哈希算不出）
         // 时不回落到 Quote 验证，门直接拒绝一切注册（fail-closed，见
         // _makeAttestationGate 对 _pqcGateBroken 的处理）。
@@ -233,7 +259,7 @@ export class SyncManager {
             onSendToPeer: (peerId, message) => {
                 const ws = this._peerWsMap.get(peerId);
                 if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(message);
+                    ws.send(this._sealOutgoing(ws, message));
                 }
             },
 
@@ -548,6 +574,7 @@ export class SyncManager {
                     requestCert: true,
                     rejectUnauthorized: false,
                 };
+                if (PQ_TLS_SUPPORTED) httpsOptions.ecdhCurve = PQ_TLS_GROUPS;
                 this._httpsServer = https.createServer(httpsOptions);
                 this._httpsServer.on('secureConnection', (tlsSocket) => {
                     if (this._pqcGateEnabled) {
@@ -606,7 +633,8 @@ export class SyncManager {
                 let registered = false;
                 const earlyMessages = [];
                 const handleMessage = (data) => {
-                    const msgStr = data.toString();
+                    const msgStr = this._openIncoming(ws, data.toString());
+                    if (msgStr === null) return;
                     if (this._handlePinCheckMessage(peerId, ws, msgStr)) return;
                     // 拦截 handshake 消息以提取 nodeId
                     this._extractNodeIdFromHandshake(peerId, msgStr);
@@ -615,6 +643,7 @@ export class SyncManager {
                 const doRegister = () => {
                     if (registered || ws.readyState !== WebSocket.OPEN) return;
                     registered = true;
+                    if (req.socket && req.socket._pqcGate) ws._pqcSession = req.socket._pqcGate.session;
                     this._registerWs(peerId, ws);
                     this.engine.peerConnected(peerId, { direction: 'inbound' });
                     // 先刷新合约缓存（可能合约有迁移），再发送 pin-check 握手
@@ -633,13 +662,15 @@ export class SyncManager {
 
                 // PQC 声明门：连接一建立就发本端声明（注册前就要发——对端
                 // 的门也在等这一份；声明本身不承载业务数据）
-                if (this._pqcGateEnabled) this._sendOwnAttestation(ws);
+                if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) this._sendOwnAttestation(ws, req.socket._pqcGate);
 
                 ws.on('message', (data) => {
                     if (!registered) {
-                        // 未注册：声明消息喂给门，其余只缓冲不处理（上限防未验证对端灌满内存）
+                        // 未注册：声明/KEM 消息喂给门，其余只缓冲不处理（上限防未验证对端灌满内存）
                         if (this._pqcGateEnabled && req.socket && req.socket._pqcGate) {
-                            if (this._tryPeerAttestation(data.toString(), req.socket._pqcGate, req.socket)) return;
+                            const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
+                            if (this._tryPeerAttestation(data.toString(), req.socket._pqcGate, req.socket, sendFn)) return;
+                            if (this._tryPeerKem(data.toString(), req.socket._pqcGate)) return;
                         }
                         if (earlyMessages.length < 1024) earlyMessages.push(data);
                         return;
@@ -689,54 +720,166 @@ export class SyncManager {
     _makeAttestationGate() {
         let resolve, reject;
         const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-        const gate = { promise, resolve, reject, claimed: false };
+        const gate = { promise, resolve, reject, claimed: false, kemClaimed: false, session: null };
         if (this._pqcGateBroken) {
             // 门必选但武装不起来：不回落 Quote 验证，直接拒绝注册
             reject(new Error('PQC attestation unavailable on this node'));
             return gate;
         }
+        // 本连接的临时 ML-KEM 钥匙：公钥随声明一起发出（进声明绑定），
+        // 私钥只留在门内，连接结束即弃
+        gate.kem = generateKemKeyPair();
+        gate.declVerified = false;
+        gate.peerDeclaration = null;
+        gate.peerKemPublicKey = null;
+        gate.peerCertPubKeyHash = null;
+        gate.ownOutSecretHex = null;
+        gate.peerInSecretHex = null;
+        gate.pendingKem = null;
+        // 声明验过且 KEM 双向秘密齐备才 settle：派生密封会话并 resolve。
+        // 任一环节失败/超时都 reject，连接随之销毁（fail-closed）。
+        gate.trySettle = (manager) => {
+            if (gate.session || !gate.declVerified || !gate.ownOutSecretHex || !gate.peerInSecretHex) return;
+            gate.session = deriveRatlsSession({
+                ownCertPubKeyHash: manager._ownCertPubKeyHash,
+                peerCertPubKeyHash: gate.peerCertPubKeyHash,
+                ownOutSecretHex: gate.ownOutSecretHex,
+                peerInSecretHex: gate.peerInSecretHex,
+            });
+            resolve(gate.session);
+        };
         setTimeout(() => reject(new Error('PQC attestation timed out')), ATTESTATION_GATE_TIMEOUT_MS);
         return gate;
     }
 
-    /** 本端声明：绑定本端证书公钥哈希——声明与这条 TLS 连接同属一个实例 */
-    _ownDeclaration() {
-        return this.pqcIdentity.createDeclaration(this._ownCertPubKeyHash);
+    /** 本端声明：绑定本端证书公钥哈希与本连接的 KEM 公钥——声明与这条连接、这把 KEM 钥匙同属一个实例 */
+    _ownDeclaration(gate) {
+        return this.pqcIdentity.createDeclaration(declarationBoundHash(this._ownCertPubKeyHash, gate.kem.kemPublicKey));
     }
 
-    _sendOwnAttestation(ws) {
+    _sendOwnAttestation(ws, gate) {
         try {
-            ws.send(JSON.stringify({ type: 'pqc-attestation', declaration: this._ownDeclaration() }));
+            ws.send(JSON.stringify({ type: 'pqc-attestation', declaration: this._ownDeclaration(gate), kemPublicKey: gate.kem.kemPublicKey }));
         } catch (err) {
             console.error('[SyncManager] Failed to send PQC attestation:', err.message);
         }
     }
 
     /**
-     * 试处理一条对端声明消息：是声明消息则接管（异步验证后 settle 门，
-     * 返回 true）；不是则返回 false，交回原消息路径。验证内容：签名
-     * 有效、绑定哈希等于对端证书公钥哈希（防声明被搬到别的连接上
-     * 重放）、度量与公钥与合约生效登记逐字一致。合约读不到按拒绝处理。
+     * 声明验过后回送本端的 KEM 密文：向对端 KEM 公钥封装一份共享秘密，
+     * 密文由本端身份钥匙签名（绑双方证书公钥哈希）。sendFn 由调用点提供
+     * （入站/出站连接的发送通道不同）。
      */
-    _tryPeerAttestation(msgStr, gate, tlsSocket) {
+    _sendKemCiphertext(gate, sendFn) {
+        try {
+            const { kemCiphertext, kemSharedSecret } = encapsulateKem(gate.peerKemPublicKey);
+            gate.ownOutSecretHex = kemSharedSecret.toString('hex');
+            const signature = this.pqcIdentity.signKemCiphertext({
+                ciphertext: kemCiphertext,
+                ownCertPubKeyHash: this._ownCertPubKeyHash,
+                peerCertPubKeyHash: gate.peerCertPubKeyHash,
+            });
+            sendFn(JSON.stringify({ type: 'pqc-kem', ciphertext: kemCiphertext, signature }));
+        } catch (err) {
+            gate.reject(err);
+        }
+    }
+
+    /**
+     * 试处理一条对端 KEM 密文消息：是则接管（返回 true）。密文签名以
+     * 对端声明里的身份公钥验（覆盖密文与双方证书哈希）；验过后用门内
+     * KEM 私钥解封装得到对端那份共享秘密。声明还没到时先暂存，声明
+     * 处理完再补处理。
+     */
+    _tryPeerKem(msgStr, gate) {
         let msg;
         try { msg = JSON.parse(msgStr); } catch { return false; }
-        if (!msg || msg.type !== 'pqc-attestation' || !msg.declaration) return false;
+        if (!msg || msg.type !== 'pqc-kem' || typeof msg.ciphertext !== 'string' || typeof msg.signature !== 'string') return false;
+        if (gate.kemClaimed) return true; // 只认第一份
+        gate.kemClaimed = true;
+        if (!gate.peerDeclaration) {
+            gate.pendingKem = msg;
+            return true;
+        }
+        this._processPeerKem(msg, gate);
+        return true;
+    }
+
+    _processPeerKem(msg, gate) {
+        try {
+            const ok = verifyKemCiphertext(gate.peerDeclaration.pqcPublicKey, {
+                ciphertext: msg.ciphertext,
+                ownCertPubKeyHash: gate.peerCertPubKeyHash,
+                peerCertPubKeyHash: this._ownCertPubKeyHash,
+            }, msg.signature);
+            if (!ok) throw new Error('KEM ciphertext signature does not verify');
+            gate.peerInSecretHex = decapsulateKem(gate.kem.kemSecretKey, msg.ciphertext).toString('hex');
+            gate.trySettle(this);
+        } catch (err) {
+            gate.reject(err);
+        }
+    }
+
+    /**
+     * 试处理一条对端声明消息：是声明消息则接管（异步验证，返回 true）；
+     * 不是则返回 false，交回原消息路径。验证内容：签名有效、绑定哈希
+     * 等于「对端证书公钥哈希 + 消息自带的 KEM 公钥」（防声明被搬到别
+     * 的连接上重放、防 KEM 公钥被替换）、度量与公钥与合约生效登记逐
+     * 字一致。合约读不到按拒绝处理。验过后回送本端 KEM 密文并尝试
+     * settle（还要等对端 KEM 密文到齐，见 _tryPeerKem）。
+     */
+    _tryPeerAttestation(msgStr, gate, tlsSocket, sendFn) {
+        let msg;
+        try { msg = JSON.parse(msgStr); } catch { return false; }
+        if (!msg || msg.type !== 'pqc-attestation' || !msg.declaration || typeof msg.kemPublicKey !== 'string') return false;
         if (gate.claimed) return true; // 只认第一份声明
         gate.claimed = true;
         (async () => {
             try {
                 const peerCert = tlsSocket.getPeerCertificate(true);
                 if (!peerCert || !peerCert.raw) throw new Error('peer certificate unavailable');
-                const expectedBoundHash = certPublicKeyHash(peerCert.raw);
+                const peerCertHash = certPublicKeyHash(peerCert.raw);
+                const expectedBoundHash = declarationBoundHash(peerCertHash, msg.kemPublicKey);
                 const ok = await verifyDeclarationWithRegistry(msg.declaration, this._contractClient, expectedBoundHash);
                 if (!ok) throw new Error('declaration does not verify against the contract registry');
-                gate.resolve();
+                const keyInfo = typeof tlsSocket.getEphemeralKeyInfo === 'function' ? tlsSocket.getEphemeralKeyInfo() : null;
+                console.log('[SyncManager] Peer declaration verified; TLS key exchange group: ' + (keyInfo && keyInfo.name ? keyInfo.name : 'unknown'));
+                gate.declVerified = true;
+                gate.peerDeclaration = msg.declaration;
+                gate.peerKemPublicKey = msg.kemPublicKey;
+                gate.peerCertPubKeyHash = peerCertHash;
+                this._sendKemCiphertext(gate, sendFn);
+                if (gate.pendingKem) {
+                    const pending = gate.pendingKem;
+                    gate.pendingKem = null;
+                    this._processPeerKem(pending, gate);
+                }
+                gate.trySettle(this);
             } catch (err) {
                 gate.reject(err);
             }
         })();
         return true;
+    }
+
+    // ========== 同步消息密封（PQC 会话层） ==========
+
+    /** 出站密封：连接有 PQC 会话时密封，否则原样（无 PQC 身份的旧路径） */
+    _sealOutgoing(ws, msgStr) {
+        return ws._pqcSession ? sealMessage(ws._pqcSession, msgStr) : msgStr;
+    }
+
+    /**
+     * 入站开启：连接有 PQC 会话时只接受密封信封，解不开（计数器不符、
+     * 认证失败、明文混入）返回 null 由调用方丢弃；无会话时原样通过。
+     */
+    _openIncoming(ws, msgStr) {
+        if (!ws._pqcSession) return msgStr;
+        const opened = openMessage(ws._pqcSession, msgStr);
+        if (opened === null) {
+            console.error('[SyncManager] Dropping undecryptable sync message (PQC session)');
+        }
+        return opened;
     }
 
     // ========== 连接远程节点 ==========
@@ -764,6 +907,7 @@ export class SyncManager {
             } else {
                 wsOptions.rejectUnauthorized = false;
             }
+            if (PQ_TLS_SUPPORTED) wsOptions.ecdhCurve = PQ_TLS_GROUPS;
             const ws = new WebSocket(url, wsOptions);
 
             // 注册完成（_finishOutboundConnect）前到达的消息只在闭包内
@@ -771,7 +915,8 @@ export class SyncManager {
             // 不知道这个 ws、事件不触发；注册完成后按原序补触发
             const earlyMessages = [];
             const handleMessage = (data) => {
-                const msgStr = data.toString();
+                const msgStr = this._openIncoming(ws, data.toString());
+                if (msgStr === null) return;
                 if (this._handlePinCheckMessage(url, ws, msgStr)) return;
                 // 拦截 handshake 消息以提取 nodeId
                 this._extractNodeIdFromHandshake(url, msgStr);
@@ -787,10 +932,12 @@ export class SyncManager {
 
                 if (this._pqcGateEnabled) {
                     // PQC 声明门：立即发本端声明，完成注册等对端声明验过
+                    // 且门内 KEM 会话建立（gate resolve 时带出密封会话）
                     const gate = this._makeAttestationGate();
                     ws._pqcGate = gate;
-                    this._sendOwnAttestation(ws);
+                    this._sendOwnAttestation(ws, gate);
                     gate.promise.then(() => {
+                        ws._pqcSession = gate.session;
                         this._finishOutboundConnect(url, ws);
                         flushEarlyMessages();
                     }).catch((err) => {
@@ -824,9 +971,11 @@ export class SyncManager {
 
             ws.on('message', (data) => {
                 if (!ws._finishedConnect) {
-                    // 未完成注册：声明消息喂给门，其余只缓冲
+                    // 未完成注册：声明/KEM 消息喂给门，其余只缓冲
                     if (this._pqcGateEnabled && ws._pqcGate && ws._socket) {
-                        if (this._tryPeerAttestation(data.toString(), ws._pqcGate, ws._socket)) return;
+                        const sendFn = (m) => { try { ws.send(m); } catch (_) {} };
+                        if (this._tryPeerAttestation(data.toString(), ws._pqcGate, ws._socket, sendFn)) return;
+                        if (this._tryPeerKem(data.toString(), ws._pqcGate)) return;
                     }
                     if (earlyMessages.length < 1024) earlyMessages.push(data);
                     return;
@@ -990,7 +1139,7 @@ export class SyncManager {
         });
         try {
             if (ws.readyState === WebSocket.OPEN) {
-                ws.send(msg);
+                ws.send(this._sealOutgoing(ws, msg));
             }
         } catch (err) {
             console.error('[SyncManager] _sendPinCheck failed for ' + peerId + ':', err.message);
@@ -1200,7 +1349,7 @@ export class SyncManager {
         const msg = JSON.stringify({ type: 'pin-check-ack', ok });
         try {
             if (ws.readyState === WebSocket.OPEN) {
-                ws.send(msg);
+                ws.send(this._sealOutgoing(ws, msg));
             }
         } catch (_) {}
     }
@@ -1363,7 +1512,7 @@ export class SyncManager {
         for (const peerId of trustedPeers) {
             const ws = this._peerWsMap.get(peerId);
             try {
-                ws.send(msg);
+                ws.send(this._sealOutgoing(ws, msg));
             } catch (err) {
                 console.error('[SyncManager] Failed to broadcast peers-list to ' + peerId + ':', err.message);
             }

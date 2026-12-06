@@ -74,6 +74,28 @@ export function buildDeclarationPayload(decl) {
   return Buffer.from(lines.join('\n'), 'utf8');
 }
 
+const KEM_EXCHANGE_DOMAIN = 'SGXW-RATLS-KEM-v1';
+
+/** RA-TLS 会话 KEM 密文的签名原文：绑发送方与接收方双方的证书公钥哈希 */
+export function buildKemCiphertextPayload({ ciphertext, ownCertPubKeyHash, peerCertPubKeyHash }) {
+  const lines = [
+    KEM_EXCHANGE_DOMAIN,
+    ownCertPubKeyHash ?? '',
+    peerCertPubKeyHash ?? '',
+    ciphertext ?? '',
+  ];
+  return Buffer.from(lines.join('\n'), 'utf8');
+}
+
+/**
+ * 校验一份 KEM 密文签名：签名须出自给定的身份公钥、且覆盖密文与双方
+ * 证书公钥哈希——密文被替换或搬到另一条连接上重放都验不过。
+ */
+export function verifyKemCiphertext(publicKeyHex, signed, signatureHex) {
+  if (!signed || typeof signed !== 'object') return false;
+  return verifyPayload(publicKeyHex, buildKemCiphertextPayload(signed), signatureHex);
+}
+
 function signPayload(secretKey, payload) {
   return hex(ml_dsa65.sign(payload, secretKey));
 }
@@ -267,5 +289,16 @@ export class PqcIdentity {
     };
     decl.signature = signPayload(this._secretKey, buildDeclarationPayload(decl));
     return decl;
+  }
+
+  /**
+   * 对一份发往对端的 ML-KEM 封装密文签名（RA-TLS 会话密钥交换用）：
+   * 签名覆盖密文与双方证书公钥哈希，接收方以声明里的身份公钥验签。
+   * @param {{ ciphertext: string, ownCertPubKeyHash: string, peerCertPubKeyHash: string }} signed
+   * @returns {string} 签名 hex
+   */
+  signKemCiphertext(signed) {
+    this.ensureKey();
+    return signPayload(this._secretKey, buildKemCiphertextPayload(signed));
   }
 }

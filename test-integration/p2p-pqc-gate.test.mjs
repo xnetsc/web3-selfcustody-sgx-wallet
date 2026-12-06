@@ -182,3 +182,55 @@ test('PQC gate: allowNonRaTls=true does not bypass the gate — no registration 
     a.stop(); b.stop();
   }
 });
+
+test('PQC gate: registration establishes a sealed ML-KEM session and pin-check completes over it', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makeNode({ which: 'A', port: 3403, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3404, peerUrls: ['wss://127.0.0.1:3403'], registry, identity: idB });
+  try {
+    await a.start();
+    await b.start();
+    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
+    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
+    assert.ok(okA && okB, 'both sides registered');
+
+    // 双方连接上都挂了密封会话，且方向密钥交叉一致（同一份 KEM 秘密派生）
+    const wsA = [...a._peerWsMap.values()][0];
+    const wsB = [...b._peerWsMap.values()][0];
+    assert.ok(wsA._pqcSession && wsB._pqcSession, 'PQC session attached on both ends');
+    assert.ok(wsA._pqcSession.sendKey.equals(wsB._pqcSession.recvKey), 'A send key == B recv key');
+    assert.ok(wsA._pqcSession.recvKey.equals(wsB._pqcSession.sendKey), 'A recv key == B send key');
+
+    // pin-check 与其 ack 都走密封信封：能完成即证明密封通道双向可用
+    const pinA = await waitFor(() => a._pinCheckedPeers.size > 0, 8000);
+    const pinB = await waitFor(() => b._pinCheckedPeers.size > 0, 8000);
+    assert.ok(pinA && pinB, `pin-check completed over the sealed channel (A=${pinA}, B=${pinB})`);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('TLS layer: the sync handshake negotiates the hybrid PQ group X25519MLKEM768 when the stack supports it', async () => {
+  const { createSecureContext } = await import('node:crypto');
+  let supported = true;
+  try { createSecureContext({ ecdhCurve: 'X25519MLKEM768:X25519:prime256v1' }); } catch { supported = false; }
+  if (!supported) return; // 旧运行时无此组：机密性由门内 ML-KEM 会话层保证，不在此断言
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makeNode({ which: 'A', port: 3405, peerUrls: [], registry, identity: idA });
+  const b = await makeNode({ which: 'B', port: 3406, peerUrls: ['wss://127.0.0.1:3405'], registry, identity: idB });
+  try {
+    await a.start();
+    await b.start();
+    const ok = await waitFor(() => a._peerWsMap.size > 0 && b._peerWsMap.size > 0, 8000);
+    assert.ok(ok, 'both sides registered');
+    const wsB = [...b._peerWsMap.values()][0];
+    const info = wsB._socket.getEphemeralKeyInfo();
+    assert.equal(info.name, 'X25519MLKEM768');
+  } finally {
+    a.stop(); b.stop();
+  }
+});
