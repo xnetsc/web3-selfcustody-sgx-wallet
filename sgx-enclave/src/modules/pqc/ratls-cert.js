@@ -12,9 +12,9 @@
  * ML-DSA 证书的栈默认协商混合组 X25519MLKEM768。
  *
  * ML-DSA 证书要求 TLS 栈认识 ML-DSA（OpenSSL 3.5+ / Node 24+）；
- * isPqcRatlsSupported() 做一次真实生成+加载探测，不支持的运行时
- * 返回 false，调用方保留原 ECDSA 证书——那种节点拿不出内嵌 PQC
- * 声明，过不了任何 PQC 对端的声明门（见 sync-manager 的声明门）。
+ * 不支持的运行时生成直接失败，调用方保留原 ECDSA 证书——那种
+ * 节点拿不出内嵌 PQC 声明，过不了任何 PQC 对端的声明门（见
+ * sync-manager 的声明门）。
  */
 
 import { generateKeyPairSync, sign, createHash, X509Certificate } from 'node:crypto';
@@ -100,28 +100,13 @@ export function generatePqcRatlsCertificate({ makeDeclaration, validityDays = 36
   const declaration = makeDeclaration(spkiHash);
   if (!declaration || typeof declaration !== 'object') throw new Error('makeDeclaration must return a declaration object');
   const certDer = buildCertificateDer({ publicKey, privateKey, declaration, validityDays });
-  return {
-    certPem: derToPem(certDer, 'CERTIFICATE'),
-    keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    spkiHash,
-  };
-}
-
-let _supported = null;
-/**
- * 本运行时能不能用 ML-DSA 证书：真实生成一张并让 TLS 栈加载一次。
- * 加载不过（旧 OpenSSL 不认 ML-DSA 的 OID）即 false，结果缓存。
- */
-export function isPqcRatlsSupported() {
-  if (_supported !== null) return _supported;
-  try {
-    const { certPem, keyPem } = generatePqcRatlsCertificate({ makeDeclaration: () => ({ probe: true }) });
-    createSecureContext({ cert: certPem, key: keyPem });
-    _supported = true;
-  } catch {
-    _supported = false;
-  }
-  return _supported;
+  const certPem = derToPem(certDer, 'CERTIFICATE');
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  // 生成即自检：让 TLS 栈真加载一次，加载不过（旧 OpenSSL 不认
+  // ML-DSA 的 OID）就抛错——做不出可用的 PQC 证书即生成失败，
+  // 不存在另一条探测路径。
+  createSecureContext({ cert: certPem, key: keyPem });
+  return { certPem, keyPem, spkiHash };
 }
 
 // ---------- 嵌入声明提取 ----------

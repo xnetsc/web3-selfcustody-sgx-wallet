@@ -31,7 +31,7 @@ import { LazyConnectionManager, DB_PATH, cleanExpiredSessions, cleanExpiredExpor
 import { CertificateVerifier } from '@xnetx/sgx-ra-tls-verify';
 import { createContractClientFromEnv } from './src/modules/contract-client/index.js';
 import { PqcIdentity } from './src/modules/pqc/pqc-identity.js';
-import { generatePqcRatlsCertificate, isPqcRatlsSupported } from './src/modules/pqc/ratls-cert.js';
+import { generatePqcRatlsCertificate } from './src/modules/pqc/ratls-cert.js';
 import { ContractPinStore } from './src/modules/contract-client/contract-pin-store.js';
 import { SyncManager } from './src/sync/sync-manager.js';
 import { createEngineFacade, shouldExecuteInternalWrite, withLocalFallback } from './src/sync/sync-adapter.js';
@@ -265,25 +265,25 @@ async function main() {
 
   // RA-TLS: certificate on disk (public), private key in memory (from gramine-launcher.js)
   const ratlsCertPath = process.env.RATLS_CERT_PATH;
-  // PQC 证书：运行时 TLS 栈支持 ML-DSA 证书时，把启动器生成的 ECDSA
-  // 证书换成 ML-DSA-65 证书——声明由身份钥匙现签、绑这张证书的公钥
-  // 哈希，嵌进证书里原 Quote 所在的扩展位；证书文件仍写回同一路径，
-  // 私钥换成内存中的 ML-DSA 钥匙。运行时不支持时保留启动器证书——
-  // 那种节点拿不出内嵌 PQC 声明，过不了任何 PQC 对端的声明门（见
+  // PQC 证书：把启动器生成的 ECDSA 证书换成 ML-DSA-65 证书——声明
+  // 由身份钥匙现签、绑这张证书的公钥哈希，嵌进证书里原 Quote 所在
+  // 的扩展位；证书文件仍写回同一路径，私钥换成内存中的 ML-DSA 钥
+  // 匙。生成失败（运行时不认 ML-DSA）时保留启动器证书——那种节点
+  // 拿不出内嵌 PQC 声明，过不了任何 PQC 对端的声明门（见
   // SyncManager 声明门），只能等运行时升级。
-  if (ratlsCertPath && isPqcRatlsSupported()) {
+  let ratlsKeyPem = null;
+  if (ratlsCertPath) {
     try {
       const pqcCert = generatePqcRatlsCertificate({
         makeDeclaration: (spkiHash) => pqcIdentity.createDeclaration(spkiHash),
       });
       fs.writeFileSync(ratlsCertPath, pqcCert.certPem);
-      global.__ratlsPrivateKeyPem = pqcCert.keyPem;
+      ratlsKeyPem = pqcCert.keyPem;
       console.log('[SGX Enclave] RA-TLS: PQC certificate (ML-DSA-65, declaration embedded)');
     } catch (err) {
       console.error('[SGX Enclave] Failed to generate PQC RA-TLS certificate, keeping launcher certificate:', err.message);
     }
   }
-  const ratlsKeyPem = global.__ratlsPrivateKeyPem || null;
   const raTlsOptions = (ratlsCertPath && ratlsKeyPem) ? {
     certPath: ratlsCertPath,
     keyPem: ratlsKeyPem,

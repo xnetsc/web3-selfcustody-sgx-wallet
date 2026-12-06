@@ -730,7 +730,7 @@ export class SyncManager {
                 return;
             }
             gate.peerCertPubKeyHash = certPublicKeyHash(peerCert.raw);
-            this._verifyEmbeddedDeclaration(gate, peerEmbedded, tlsSocket);
+            this._verifyEmbeddedDeclaration(gate, peerEmbedded);
         } catch (err) {
             gate.reject(err);
         }
@@ -741,16 +741,12 @@ export class SyncManager {
      * 希本身（与原 Quote 以 REPORTDATA 绑证书公钥同位）、度量与公
      * 钥与合约生效登记逐字一致。合约读不到按拒绝处理。认证只认这
      * 道门，不看 TLS 协商出了什么组——密钥交换是协议栈在握手里做
-     * 的事，不构成认证条件；协商组仅在客户端侧能读到时记一行备查。
+     * 的事，不构成认证条件。
      */
-    async _verifyEmbeddedDeclaration(gate, embedded, tlsSocket) {
+    async _verifyEmbeddedDeclaration(gate, embedded) {
         try {
             const ok = await verifyDeclarationWithRegistry(embedded, this._contractClient, gate.peerCertPubKeyHash);
             if (!ok) throw new Error('embedded declaration does not verify against the contract registry');
-            const keyInfo = tlsSocket && typeof tlsSocket.getEphemeralKeyInfo === 'function' ? tlsSocket.getEphemeralKeyInfo() : null;
-            if (keyInfo && keyInfo.name) {
-                console.log('[SyncManager] Peer embedded declaration verified; TLS key exchange group: ' + keyInfo.name);
-            }
             gate.declVerified = true;
             gate.peerDeclaration = embedded;
             gate.resolve();

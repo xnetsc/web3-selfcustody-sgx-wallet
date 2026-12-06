@@ -7,7 +7,7 @@ const config = {
       viaIR: true,
       optimizer: {
         enabled: true,
-        runs: 50,
+        runs: 200,
       },
     },
   },

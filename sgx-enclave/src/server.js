@@ -50,7 +50,6 @@
 
 import express from 'express';
 import crypto from 'crypto';
-import { getAttestationQuote } from './modules/remote-attestation/index.js';
 import { attestationBoundHash } from './modules/pqc/pqc-identity.js';
 import { classifyCoordinationError } from './sync/sync-adapter.js';
 
@@ -223,7 +222,7 @@ function createWriteProxyMiddleware(syncManager) {
  * @param {import('./sync/sync-manager.js').SyncManager|null} [syncManager] - 同步管理器（2PC 用）
  * @returns {express.Application}
  */
-export function createApp(handlers, accountFreezeManager, syncManager = null, pqcIdentity = null) {
+export function createApp(handlers, accountFreezeManager, syncManager, pqcIdentity) {
   // 路由统一经 W 注册：把 PQC 身份服务带进 wrap 的应答信封逻辑
   const W = (fn, fm, sm, gp, opts = {}) => wrap(fn, fm, sm, gp, { ...opts, pqcIdentity });
   const app = express();
@@ -340,7 +339,6 @@ export function createApp(handlers, accountFreezeManager, syncManager = null, pq
  *   - attestation 是 enclave 以 PQC 身份钥匙对（度量组 + SHA256(data)）的
  *     签名声明：验证方验签后，再以合约上生效状态的身份登记比对度量与
  *     公钥，才确认应答确出自登记在册的 enclave 代码
- *   - 未注入 PQC 身份服务时（独立测试等）退回 { attestationQuote, data }
  *
  * 异常响应（非 200）：
  *   { error: "错误消息" }
@@ -509,14 +507,9 @@ function wrap(fn, accountFreezeManager, syncManager, getPath, options = {}) {
       // 将 handler 返回值序列化为 JSON 字符串
       const data = JSON.stringify(result);
       // 应答证明：PQC 声明绑定 SHA256(data)（度量组 + 公钥 + 签名，验证方
-      // 再以合约生效登记比对）；未注入 PQC 身份服务时退回旧 quote 信封
-      let envelope;
-      if (options.pqcIdentity) {
-        const attestation = options.pqcIdentity.createDeclaration(attestationBoundHash(data));
-        envelope = { attestation, data };
-      } else {
-        envelope = { attestationQuote: getAttestationQuote(data), data };
-      }
+      // 再以合约生效登记比对）。信封只有这一种形态，无例外。
+      const attestation = options.pqcIdentity.createDeclaration(attestationBoundHash(data));
+      const envelope = { attestation, data };
       if (proxiedSyncEntries) envelope.syncEntries = proxiedSyncEntries;
       return res.json(envelope);
     } catch (err) {

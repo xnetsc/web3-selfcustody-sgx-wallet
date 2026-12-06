@@ -21,7 +21,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { createSecureContext } from 'node:tls';
 import tls from 'node:tls';
 import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
-import { generatePqcRatlsCertificate, extractEmbeddedDeclaration, isPqcRatlsSupported } from '../sgx-enclave/src/modules/pqc/ratls-cert.js';
+import { generatePqcRatlsCertificate, extractEmbeddedDeclaration } from '../sgx-enclave/src/modules/pqc/ratls-cert.js';
 import { verifyDeclarationWithRegistry } from '../sgx-enclave/src/modules/pqc/declaration-verifier.js';
 
 const require_fn = createRequire(import.meta.url);
@@ -54,8 +54,7 @@ function spkiHashOf(certPem) {
   return createHash('sha256').update(spki).digest('hex');
 }
 
-test('PQC cert: supported on this runtime, loads into TLS, declaration extracts and verifies', async () => {
-  assert.equal(isPqcRatlsSupported(), true);
+test('PQC cert: generates on this runtime, loads into TLS, declaration extracts and verifies', async () => {
   const identity = makeIdentity();
   const { certPem, keyPem, spkiHash } = generatePqcRatlsCertificate({
     makeDeclaration: (h) => identity.createDeclaration(h),

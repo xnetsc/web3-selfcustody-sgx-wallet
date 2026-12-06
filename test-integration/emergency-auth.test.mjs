@@ -35,6 +35,7 @@ import { EmergencyLogQueryHandler } from '../sgx-enclave/src/api/emergency-log-q
 import { verifyExecutionLogChain, computeExecutionLogHash, GENESIS_PREV_HASH } from '../sgx-enclave/src/modules/emergency-auth/execution-log.js';
 import { createConnProxy, BUSINESS_TABLES, createSQLiteAdapter, entriesVisibleLocally } from '../sgx-enclave/src/sync/sync-adapter.js';
 import { createApp } from '../sgx-enclave/src/server.js';
+import { PqcIdentity } from '../sgx-enclave/src/modules/pqc/pqc-identity.js';
 
 // ============ 常量 ============
 
@@ -816,7 +817,11 @@ function makeRoutingApp({ isLeader }) {
     rollbackManualTransaction: () => {},
     broadcastAbort: () => {},
   };
-  const app = createApp({ evidenceQueryHandler }, accountFreezeManager, syncManager);
+  const pqcIdentity = new PqcIdentity({
+    db: new Database(':memory:'),
+    measurementProvider: () => ({ mrenclave: 'aa'.repeat(32), mrsigner: 'bb'.repeat(32), isvprodid: 1, isvsvn: 1 }),
+  });
+  const app = createApp({ evidenceQueryHandler }, accountFreezeManager, syncManager, pqcIdentity);
   return { app, calls };
 }
 
