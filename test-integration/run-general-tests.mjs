@@ -20,6 +20,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import cborPkg from 'cbor';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 const { encode: cborEncode } = cborPkg;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -90,10 +91,10 @@ const WALLET_TRUST_CONTRACT_ABI = [
   'function getRuntimeParams() external view returns (string)',
   'function getPublicInfo() external view returns (string, string, tuple(bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, string description)[])',
   // 平台白名单
-  'function addPlatformAddress(address _addr) external',
-  'function removePlatformAddress(address _addr) external',
-  'function isPlatformWhitelisted(address _addr) external view returns (bool)',
-  'function getPlatformWhitelist() external view returns (address[])',
+  'function addPlatformPublicKey(bytes _pqcPublicKey) external',
+  'function removePlatformPublicKey(bytes _pqcPublicKey) external',
+  'function isPlatformWhitelisted(bytes32 _publicKeyHash) external view returns (bool)',
+  'function getPlatformWhitelist() external view returns (bytes32[])',
   // Enclave 白名单
   'function addEnclaveIdentity(bytes32 _mrenclave, bytes32 _mrsigner, uint16 _isvprodid, uint16 _isvsvn, string calldata _description) external',
   'function removeEnclaveIdentity(bytes32 _mrenclave) external',
@@ -118,11 +119,11 @@ const WALLET_TRUST_CONTRACT_ABI = [
   // 事件
   'event CodeRepositoryUpdated(string codeRepository)',
   'event RuntimeParamsUpdated(string runtimeParams)',
-  'event PlatformAddressAdded(address indexed addr)',
-  'event PlatformAddressRemoved(address indexed addr)',
+  'event PlatformPublicKeyAdded(bytes32 indexed publicKeyHash)',
+  'event PlatformPublicKeyRemoved(bytes32 indexed publicKeyHash)',
   'event EnclaveIdentityAdded(bytes32 mrenclave, bytes32 mrsigner, string description)',
   'event EnclaveIdentityRemoved(bytes32 mrenclave)',
-  'event AuthorizationRevoked(string userId, string authorizationId, address grantee, bytes32 passkeyPubKeyX, bytes32 passkeyPubKeyY)',
+  'event AuthorizationRevoked(string userId, string authorizationId, bytes32 grantee, bytes32 passkeyPubKeyX, bytes32 passkeyPubKeyY)',
 ];
 
 /**
@@ -130,11 +131,11 @@ const WALLET_TRUST_CONTRACT_ABI = [
  * 消息格式：sha256(abi.encodePacked(userId, authorizationId, grantee))
  * 签名格式：IEEE P1363（r || s，各 32 字节），s 已规范化（low-s）
  */
-function signP256ForRevocation(privateKey, userId, authorizationId, granteeAddress) {
+function signP256ForRevocation(privateKey, userId, authorizationId, grantee) {
   // 复现合约内的 sha256(abi.encodePacked(userId, authorizationId, grantee))
   const packed = ethers.solidityPacked(
-    ['string', 'string', 'address'],
-    [userId, authorizationId, granteeAddress]
+    ['string', 'string', 'bytes32'],
+    [userId, authorizationId, grantee]
   );
   const msgBytes = Buffer.from(ethers.getBytes(packed));
 
@@ -212,8 +213,10 @@ console.log(`[Setup] SGX_MODE: ${SGX_MODE}`);
 // 1. Key generation (real keypairs)
 // ============================================================
 
-const platformWallet = ethers.Wallet.createRandom();
-const PLATFORM_ADDRESS = platformWallet.address;
+// 平台身份是 ML-DSA-65 钥匙对；身份句柄 = keccak256(公钥)，与合约白名单条目一致
+const platformKeyPair = ml_dsa65.keygen();
+const PLATFORM_PUBLIC_KEY = '0x' + Buffer.from(platformKeyPair.publicKey).toString('hex');
+const PLATFORM_PUBLIC_KEY_HASH = ethers.keccak256(platformKeyPair.publicKey).toLowerCase();
 
 const p256KeyPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const p256PublicDer = p256KeyPair.publicKey.export({ type: 'spki', format: 'der' });
@@ -231,8 +234,7 @@ const PUBLIC_KEY_COSE = cborEncode(new Map([
   [-3, PUBLIC_KEY_Y],
 ]));
 
-console.log(`[Setup] Platform address: ${PLATFORM_ADDRESS}`);
-console.log(`[Setup] Platform private key: ${platformWallet.privateKey}`);
+console.log(`[Setup] Platform public key hash: ${PLATFORM_PUBLIC_KEY_HASH}`);
 console.log(`[Setup] P256 publicKeyX: ${PUBLIC_KEY_X.toString('hex')}`);
 console.log(`[Setup] P256 publicKeyY: ${PUBLIC_KEY_Y.toString('hex')}`);
 console.log(`[Setup] P256 publicKeyCose (base64url): ${PUBLIC_KEY_COSE.toString('base64url').substring(0, 20)}...`);
@@ -241,14 +243,18 @@ console.log(`[Setup] P256 publicKeyCose (base64url): ${PUBLIC_KEY_COSE.toString(
 // 2. Helper functions
 // ============================================================
 
+function signPayloadWith(keyPair, payloadStr) {
+  return '0x' + Buffer.from(ml_dsa65.sign(Buffer.from(payloadStr, 'utf8'), keyPair.secretKey)).toString('hex');
+}
+
 async function signPayload(payloadStr) {
-  return platformWallet.signMessage(payloadStr);
+  return signPayloadWith(platformKeyPair, payloadStr);
 }
 
 async function buildRequest(payloadObj) {
   const payload = JSON.stringify(payloadObj);
   const platformSignature = await signPayload(payload);
-  return { payload, platformSignature };
+  return { payload, platformSignature, platformPublicKey: PLATFORM_PUBLIC_KEY };
 }
 
 function toBase64URL(buf) {
@@ -607,8 +613,8 @@ function buildImages() {
 
 function startEnclaveContainer(contractEnvOverride = {}) {
   console.log('[Setup] Starting sgx-enclave...');
-  runScript('start-enclave.sh', [PLATFORM_ADDRESS], contractEnvOverride);
-  console.log(`[Setup] Enclave container started: ${ENCLAVE_CONTAINER} (PLATFORM_WHITELIST=${PLATFORM_ADDRESS})`);
+  runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], contractEnvOverride);
+  console.log(`[Setup] Enclave container started: ${ENCLAVE_CONTAINER} (PLATFORM_PUBLIC_KEY=${PLATFORM_PUBLIC_KEY})`);
 }
 
 function showContainerLogs(containerName, lines = 80) {
@@ -999,7 +1005,7 @@ async function testTxSign() {
   const authorizationJson = JSON.stringify({
     userId: state.userId,
     authorizationId: state.authorizationId,
-    grantee: [PLATFORM_ADDRESS],
+    grantee: [PLATFORM_PUBLIC_KEY_HASH],
     credentialId: state.credentialId,
     scope: {
       targetAddresses: [{ chainId: '1', address: '0x' + '00'.repeat(20) }],
@@ -1077,7 +1083,7 @@ async function testTxSignRawHex() {
     const authorizationJson = JSON.stringify({
       userId: state.userId,
       authorizationId,
-      grantee: [PLATFORM_ADDRESS],
+      grantee: [PLATFORM_PUBLIC_KEY_HASH],
       credentialId: state.credentialId,
       scope: {
         targetAddresses: [
@@ -2190,7 +2196,7 @@ async function testAuthRevocationEndpoints() {
   console.log('\n=== 17b. POST /api/auth/revoke + /api/auth/revocation/query ===');
   if (!state.authorizationId) { skip('auth/revoke endpoints', 'no authorization fixture'); return; }
 
-  const queryKey = { userId: state.userId, authorizationId: state.authorizationId, grantee: PLATFORM_ADDRESS };
+  const queryKey = { userId: state.userId, authorizationId: state.authorizationId, grantee: PLATFORM_PUBLIC_KEY_HASH };
 
   // 撤销前公开查询：未撤销
   const beforeRes = await httpPost('/api/auth/revocation/query', { keys: [queryKey] });
@@ -2217,12 +2223,12 @@ async function testAuthRevocationEndpoints() {
   const p256Uncompressed = p256PubDer.subarray(p256PubDer.length - 65);
   const pubKeyX = '0x' + p256Uncompressed.subarray(1, 33).toString('hex');
   const pubKeyY = '0x' + p256Uncompressed.subarray(33, 65).toString('hex');
-  const { r, s } = signP256ForRevocation(p256KeyPair.privateKey, state.userId, state.authorizationId, PLATFORM_ADDRESS);
+  const { r, s } = signP256ForRevocation(p256KeyPair.privateKey, state.userId, state.authorizationId, PLATFORM_PUBLIC_KEY_HASH);
   const revokeRes = await httpPost('/api/auth/revoke', await buildRequest({
     userId: state.userId,
     authorizationId: state.authorizationId,
     credentialId: state.credentialId,
-    grantee: PLATFORM_ADDRESS,
+    grantee: PLATFORM_PUBLIC_KEY_HASH,
     passkeyPubKeyX: pubKeyX,
     passkeyPubKeyY: pubKeyY,
     signatureR: r,
@@ -2501,15 +2507,15 @@ async function testPlatformWalletList() {
 async function testAuthErrors() {
   console.log('\n=== Auth error tests ===');
 
-  const badBody = { payload: JSON.stringify({ userId: 'test' }), platformSignature: '0x' + '00'.repeat(65) };
+  const badBody = { payload: JSON.stringify({ userId: 'test' }), platformSignature: '0x' + '00'.repeat(65), platformPublicKey: PLATFORM_PUBLIC_KEY };
   const res1 = await httpPost('/api/passkey/list', badBody);
   assert(res1.status === 401, 'invalid signature returns 401');
 
-  const otherWallet = ethers.Wallet.createRandom();
+  const otherKeyPair = ml_dsa65.keygen();
   const payloadStr = JSON.stringify({ userId: 'test' });
-  const otherSig = await otherWallet.signMessage(payloadStr);
-  const res2 = await httpPost('/api/passkey/list', { payload: payloadStr, platformSignature: otherSig });
-  assert(res2.status === 401, 'non-whitelisted address returns 401');
+  const otherSig = signPayloadWith(otherKeyPair, payloadStr);
+  const res2 = await httpPost('/api/passkey/list', { payload: payloadStr, platformSignature: otherSig, platformPublicKey: '0x' + Buffer.from(otherKeyPair.publicKey).toString('hex') });
+  assert(res2.status === 401, 'non-whitelisted public key returns 401');
 
   const body3 = await buildRequest({});
   const res3 = await httpPost('/api/passkey/list', body3);
@@ -2590,38 +2596,40 @@ async function testContractStandalone() {
   // ---- 平台白名单 ----
   console.log('\n  [Contract] Platform Whitelist');
 
-  const testPlatformAddr = ethers.Wallet.createRandom().address;
-  const txAdd = await contract.addPlatformAddress(testPlatformAddr, { nonce: getOwnerNonce() });
+  const testPlatformKeyPair = ml_dsa65.keygen();
+  const testPlatformPubKey = '0x' + Buffer.from(testPlatformKeyPair.publicKey).toString('hex');
+  const testPlatformHash = ethers.keccak256(testPlatformKeyPair.publicKey).toLowerCase();
+  const txAdd = await contract.addPlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
   await txAdd.wait();
-  const isWhitelisted = await contract.isPlatformWhitelisted(testPlatformAddr);
-  assert(isWhitelisted === true, 'contract: addPlatformAddress + isPlatformWhitelisted');
+  const isWhitelisted = await contract.isPlatformWhitelisted(testPlatformHash);
+  assert(isWhitelisted === true, 'contract: addPlatformPublicKey + isPlatformWhitelisted');
 
   const whitelist = await contract.getPlatformWhitelist();
-  assert(whitelist.some(a => a.toLowerCase() === testPlatformAddr.toLowerCase()), 'contract: getPlatformWhitelist contains added address');
+  assert(whitelist.some(a => a.toLowerCase() === testPlatformHash), 'contract: getPlatformWhitelist contains added public key hash');
 
-  const txRemove = await contract.removePlatformAddress(testPlatformAddr, { nonce: getOwnerNonce() });
+  const txRemove = await contract.removePlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
   await txRemove.wait();
-  const isWhitelistedAfter = await contract.isPlatformWhitelisted(testPlatformAddr);
-  assert(isWhitelistedAfter === false, 'contract: removePlatformAddress');
+  const isWhitelistedAfter = await contract.isPlatformWhitelisted(testPlatformHash);
+  assert(isWhitelistedAfter === false, 'contract: removePlatformPublicKey');
 
   // 重复添加应该 revert
-  const txAdd2 = await contract.addPlatformAddress(testPlatformAddr, { nonce: getOwnerNonce() });
+  const txAdd2 = await contract.addPlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() });
   await txAdd2.wait();
   try {
-    await contract.addPlatformAddress(testPlatformAddr);
-    assert(false, 'contract: duplicate addPlatformAddress should revert');
+    await contract.addPlatformPublicKey(testPlatformPubKey);
+    assert(false, 'contract: duplicate addPlatformPublicKey should revert');
   } catch (err) {
-    assert(err.message.includes('Already whitelisted') || err.message.includes('revert'), 'contract: duplicate addPlatformAddress reverts');
+    assert(err.message.includes('Already whitelisted') || err.message.includes('revert'), 'contract: duplicate addPlatformPublicKey reverts');
   }
   // 清理
-  await (await contract.removePlatformAddress(testPlatformAddr, { nonce: getOwnerNonce() })).wait();
+  await (await contract.removePlatformPublicKey(testPlatformPubKey, { nonce: getOwnerNonce() })).wait();
 
   // 非 owner 不能操作白名单
   try {
-    await contractAsAddr1.addPlatformAddress(testPlatformAddr);
-    assert(false, 'contract: non-owner addPlatformAddress should revert');
+    await contractAsAddr1.addPlatformPublicKey(testPlatformPubKey);
+    assert(false, 'contract: non-owner addPlatformPublicKey should revert');
   } catch (err) {
-    assert(err.message.includes('OwnableUnauthorizedAccount') || err.message.includes('revert'), 'contract: non-owner addPlatformAddress reverts');
+    assert(err.message.includes('OwnableUnauthorizedAccount') || err.message.includes('revert'), 'contract: non-owner addPlatformPublicKey reverts');
   }
 
   // ---- Enclave 白名单 ----
@@ -2658,7 +2666,7 @@ async function testContractStandalone() {
 
   const revokeUserId = 'test-user-' + crypto.randomBytes(4).toString('hex');
   const revokeAuthId = 'test-auth-' + crypto.randomBytes(4).toString('hex');
-  const revokeGrantee = addr1Signer.address;
+  const revokeGrantee = PLATFORM_PUBLIC_KEY_HASH;
 
   // 生成 P256 密钥对
   const p256KeyPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -2783,70 +2791,74 @@ async function testContractTeeCollaboration() {
   assert(infoParsed !== null, 'contract+tee: enclave/info has valid response');
   console.log(`  [info] enclave/info status=${infoRes.status}, has runtimeParams=${!!infoParsed?.data}`);
 
-  // ---- 测试 2: 合约平台白名单覆盖 env 白名单 ----
-  console.log('\n  [Contract+TEE] Test 2: Contract platform whitelist overrides env whitelist');
+  // ---- 测试 2: 合约平台白名单是 TEE 接受平台签名的唯一依据 ----
+  console.log('\n  [Contract+TEE] Test 2: Contract platform whitelist governs TEE acceptance');
 
   // 测试思路：
-  // 1. 在合约上添加一个全新的随机地址（不在 env PLATFORM_WHITELIST 中）
+  // 1. 在合约上添加一个全新的随机平台公钥
   // 2. 等待 TEE 缓存刷新（setup-contract.sh 设置 refreshInterval=5s，等待 8 秒）
-  // 3. 用这个新地址签名，验证 TEE 接受它（证明合约白名单覆盖了 env 白名单）
+  // 3. 用这个新公钥签名，验证 TEE 接受它（证明 TEE 以合约白名单为准）
   // 4. 清理：从合约移除该地址，等待缓存刷新，验证 TEE 拒绝该地址
 
-  // 在合约上添加一个新的随机地址（不在 env 白名单中）
-  const newPlatformWallet = ethers.Wallet.createRandom();
-  const newPlatformAddr = newPlatformWallet.address;
-  const txAddNew = await contract.addPlatformAddress(newPlatformAddr, { nonce: getOwnerNonceTee() });
+  // 在合约上添加一个新的随机平台公钥（不在 env 白名单中）
+  const newPlatformKeyPair = ml_dsa65.keygen();
+  const newPlatformPubKey = '0x' + Buffer.from(newPlatformKeyPair.publicKey).toString('hex');
+  const newPlatformHash = ethers.keccak256(newPlatformKeyPair.publicKey).toLowerCase();
+  const txAddNew = await contract.addPlatformPublicKey(newPlatformPubKey, { nonce: getOwnerNonceTee() });
   await txAddNew.wait();
-  const isNewAddrWhitelisted = await contract.isPlatformWhitelisted(newPlatformAddr);
-  assert(isNewAddrWhitelisted === true, 'contract+tee: new address added to contract whitelist');
-  console.log(`  [info] New address added to contract whitelist: ${newPlatformAddr}`);
+  const isNewAddrWhitelisted = await contract.isPlatformWhitelisted(newPlatformHash);
+  assert(isNewAddrWhitelisted === true, 'contract+tee: new public key added to contract whitelist');
+  console.log(`  [info] New public key added to contract whitelist: ${newPlatformHash}`);
 
   // 等待 TEE 缓存刷新（refreshInterval=5s，等待 12 秒确保刷新完成）
   console.log(`  [info] Waiting 12s for TEE cache refresh (refreshInterval=5s)...`);
   await new Promise(r => setTimeout(r, 12000));
 
-  // 用新地址签名，验证 TEE 接受它（证明合约白名单覆盖了 env 白名单）
+  // 用新公钥签名，验证 TEE 接受它（证明合约白名单覆盖了 env 白名单）
   const newAddrPayload = JSON.stringify({ userId: state.userId });
-  const newAddrSig = await newPlatformWallet.signMessage(newAddrPayload);
+  const newAddrSig = signPayloadWith(newPlatformKeyPair, newAddrPayload);
   const newAddrRes = await httpPost('/api/passkey/list', {
     payload: newAddrPayload,
     platformSignature: newAddrSig,
+    platformPublicKey: newPlatformPubKey,
   });
-  // 新地址在合约白名单中，TEE 应该接受（返回 200 或 400，不是 401）
-  assert(newAddrRes.status !== 401, 'contract+tee: new contract-whitelisted address is accepted by TEE (not 401)');
-  console.log(`  [info] New contract-whitelisted address accepted by TEE: status=${newAddrRes.status}`);
+  // 新公钥在合约白名单中，TEE 应该接受（返回 200 或 400，不是 401）
+  assert(newAddrRes.status !== 401, 'contract+tee: new contract-whitelisted public key is accepted by TEE (not 401)');
+  console.log(`  [info] New contract-whitelisted public key accepted by TEE: status=${newAddrRes.status}`);
 
-  // 清理：从合约移除新添加的地址
-  await (await contract.removePlatformAddress(newPlatformAddr, { nonce: getOwnerNonceTee() })).wait();
-  console.log(`  [info] New address removed from contract whitelist`);
+  // 清理：从合约移除新添加的公钥
+  await (await contract.removePlatformPublicKey(newPlatformPubKey, { nonce: getOwnerNonceTee() })).wait();
+  console.log(`  [info] New public key removed from contract whitelist`);
 
   // 等待 TEE 缓存刷新（确保移除生效，等待 12 秒）
   console.log(`  [info] Waiting 12s for TEE cache refresh after removal...`);
   await new Promise(r => setTimeout(r, 12000));
 
-  // 验证移除后 TEE 拒绝该地址
-  const removedAddrSig = await newPlatformWallet.signMessage(newAddrPayload);
+  // 验证移除后 TEE 拒绝该公钥
+  const removedAddrSig = signPayloadWith(newPlatformKeyPair, newAddrPayload);
   const removedAddrRes = await httpPost('/api/passkey/list', {
     payload: newAddrPayload,
     platformSignature: removedAddrSig,
+    platformPublicKey: newPlatformPubKey,
   });
-  assert(removedAddrRes.status === 401, 'contract+tee: removed address is rejected by TEE (401)');
-  console.log(`  [info] Removed address correctly rejected by TEE: status=${removedAddrRes.status}`);
+  assert(removedAddrRes.status === 401, 'contract+tee: removed public key is rejected by TEE (401)');
+  console.log(`  [info] Removed public key correctly rejected by TEE: status=${removedAddrRes.status}`);
 
-  // 验证合约白名单中有测试平台地址（已在 setup-contract.sh 中添加）
-  const isTestAddrWhitelisted = await contract.isPlatformWhitelisted(PLATFORM_ADDRESS);
-  assert(isTestAddrWhitelisted === true, 'contract+tee: test platform address is in contract whitelist');
+  // 验证合约白名单中有测试平台公钥（已在 setup-contract.sh 中添加）
+  const isTestAddrWhitelisted = await contract.isPlatformWhitelisted(PLATFORM_PUBLIC_KEY_HASH);
+  assert(isTestAddrWhitelisted === true, 'contract+tee: test platform public key is in contract whitelist');
 
-  // 用非白名单地址签名，TEE 应该拒绝（基本白名单功能验证）
-  const nonWhitelistedWallet = ethers.Wallet.createRandom();
+  // 用非白名单公钥签名，TEE 应该拒绝（基本白名单功能验证）
+  const nonWhitelistedKeyPair = ml_dsa65.keygen();
   const testPayload = JSON.stringify({ userId: state.userId });
-  const nonWhitelistedSig = await nonWhitelistedWallet.signMessage(testPayload);
+  const nonWhitelistedSig = signPayloadWith(nonWhitelistedKeyPair, testPayload);
   const nonWhitelistedRes = await httpPost('/api/passkey/list', {
     payload: testPayload,
     platformSignature: nonWhitelistedSig,
+    platformPublicKey: '0x' + Buffer.from(nonWhitelistedKeyPair.publicKey).toString('hex'),
   });
-  assert(nonWhitelistedRes.status === 401, 'contract+tee: non-whitelisted address returns 401');
-  console.log(`  [info] non-whitelisted address correctly rejected: status=${nonWhitelistedRes.status}`);
+  assert(nonWhitelistedRes.status === 401, 'contract+tee: non-whitelisted public key returns 401');
+  console.log(`  [info] non-whitelisted public key correctly rejected: status=${nonWhitelistedRes.status}`);
 
   // ---- 测试 3: 授权撤销联动 ----
   console.log('\n  [Contract+TEE] Test 3: Authorization revocation via contract');
@@ -2900,7 +2912,7 @@ async function testContractTeeCollaboration() {
   const revokeAuthJson = JSON.stringify({
     userId: state.userId,
     authorizationId: revokeTestAuthId,
-    grantee: [PLATFORM_ADDRESS],
+    grantee: [PLATFORM_PUBLIC_KEY_HASH],
     credentialId: state.credentialId,
     scope: {
       targetAddresses: [{ chainId: '1', address: '0x' + '00'.repeat(20) }],
@@ -2955,7 +2967,7 @@ async function testContractTeeCollaboration() {
     p256KeyPair.privateKey,
     state.userId,
     revokeTestAuthId,
-    PLATFORM_ADDRESS
+    PLATFORM_PUBLIC_KEY_HASH
   );
   const p256PubDer = p256KeyPair.publicKey.export({ type: 'spki', format: 'der' });
   const p256Uncompressed = p256PubDer.subarray(p256PubDer.length - 65);
@@ -2963,7 +2975,7 @@ async function testContractTeeCollaboration() {
   const pubKeyY = '0x' + p256Uncompressed.subarray(33, 65).toString('hex');
 
   const txRevoke = await contract.revokeAuthorization(
-    state.userId, revokeTestAuthId, PLATFORM_ADDRESS,
+    state.userId, revokeTestAuthId, PLATFORM_PUBLIC_KEY_HASH,
     pubKeyX, pubKeyY, revokeR, revokeS,
     { nonce: getOwnerNonceTee() }
   );
@@ -3433,7 +3445,7 @@ async function testEmergencyAuthorization() {
     type: 'emergency',
     operatorUserId: opUserId,
     operatorCredentialId: opCredIdB64,
-    grantee: PLATFORM_ADDRESS,
+    grantee: PLATFORM_PUBLIC_KEY_HASH,
     wallets: [
       { userId: victim1, policy: { operations: { wallet_create: { chains: [1] } } } },
       { userId: victim2, policy: { operations: { wallet_create: { chains: [1] } } } },
@@ -3449,7 +3461,7 @@ async function testEmergencyAuthorization() {
 
   const txSet = await contract.setEmergencyAuthorization(
     authObj.authorizationId, '0x' + authHash.toString('hex'),
-    opUserId, opPubKeyHash, PLATFORM_ADDRESS, Math.floor(deadlineMs / 1000),
+    opUserId, opPubKeyHash, PLATFORM_PUBLIC_KEY_HASH, Math.floor(deadlineMs / 1000),
     { nonce: getOwnerNonce() },
   );
   await txSet.wait();
@@ -3617,7 +3629,7 @@ async function testMultiNodeSync() {
         console.log('  [info] attestation.allowNonRaTls ensured true for node B boot');
       }
     } catch (e) { console.log('  [warn] could not ensure attestation params: ' + e.message); }
-    runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+    runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
       ENCLAVE_CONTAINER: NODE_B,
       ENCLAVE_HTTP_PORT: String(NODE_B_HTTP),
       SYNC_LISTEN_PORT: '3308',
@@ -3798,7 +3810,7 @@ async function testCodeIntegrity() {
   await new Promise((r) => server.listen(ARCHIVE_PORT, '0.0.0.0', r));
   console.log(`  [info] code archives served on port ${ARCHIVE_PORT}`);
 
-  const startNodeC = () => runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+  const startNodeC = () => runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
     ENCLAVE_CONTAINER: NODE_C,
     ENCLAVE_HTTP_PORT: String(NODE_C_HTTP),
     SYNC_LISTEN_PORT: '3309',
@@ -3958,7 +3970,7 @@ async function testRpcTlsCaCert() {
     try { return execSync(`docker logs ${NODE_F} 2>&1`, { stdio: 'pipe', timeout: 10000 }).toString(); }
     catch { return ''; }
   };
-  const startNodeF = (caCertEnv) => runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+  const startNodeF = (caCertEnv) => runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
     ENCLAVE_CONTAINER: NODE_F,
     ENCLAVE_HTTP_PORT: String(NODE_F_HTTP),
     SYNC_LISTEN_PORT: '3310',
@@ -4071,7 +4083,7 @@ async function testNtpCalibration() {
     try { return execSync(`docker logs ${ENCLAVE_CONTAINER} 2>&1`, { stdio: 'pipe', timeout: 10000 }).toString(); }
     catch { return ''; }
   };
-  const startNodeD = () => runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+  const startNodeD = () => runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
     ENCLAVE_CONTAINER: NODE_D,
     ENCLAVE_HTTP_PORT: String(NODE_D_HTTP),
     SYNC_LISTEN_PORT: '3311',
@@ -4173,7 +4185,7 @@ async function testRaTlsGate() {
         catch { return ''; }
     };
     const bootPair = async () => {
-        const startNode = (n, peer) => runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+        const startNode = (n, peer) => runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
             ENCLAVE_CONTAINER: n.name,
             ENCLAVE_HTTP_PORT: String(n.http),
             SYNC_LISTEN_PORT: String(n.sync),
@@ -4290,7 +4302,7 @@ async function testContractPinVolume() {
     const volume = 'sgx-wallet-pin-test';
     const p1 = { name: 'test-sgx-enclave-8', http: 3007 };
     const p2 = { name: 'test-sgx-enclave-9', http: 3008 };
-    const startPinned = (n, syncPort, address) => runScript('start-enclave.sh', [PLATFORM_ADDRESS], {
+    const startPinned = (n, syncPort, address) => runScript('start-enclave.sh', [PLATFORM_PUBLIC_KEY], {
         ENCLAVE_CONTAINER: n.name,
         ENCLAVE_HTTP_PORT: String(n.http),
         SYNC_LISTEN_PORT: String(syncPort),
@@ -4353,8 +4365,10 @@ async function testContractMigrationAndPin() {
   }
 
   const HARDHAT_OWNER_PRIVKEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
-  const PLATFORM3_ADDRESS = '0x90F79bf6EB2c4f870365E785982E1f101E93b906';
-  const PLATFORM3_PRIVKEY = '0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6';
+  // 平台3：以固定种子确定性生成的 ML-DSA 钥匙对（跨运行稳定）
+  const PLATFORM3_KEYPAIR = ml_dsa65.keygen(ethers.getBytes('0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6'));
+  const PLATFORM3_PUBLIC_KEY = '0x' + Buffer.from(PLATFORM3_KEYPAIR.publicKey).toString('hex');
+  const PLATFORM3_ADDRESS = ethers.keccak256(PLATFORM3_KEYPAIR.publicKey).toLowerCase();
   const dockerHostRpcUrl = contractEnv.rpcUrl.replace('127.0.0.1', '172.17.0.1').replace('localhost', '172.17.0.1');
 
   const provider = new ethers.JsonRpcProvider(contractEnv.rpcUrl);
@@ -4368,13 +4382,13 @@ async function testContractMigrationAndPin() {
     return _nonceCounter++;
   };
 
-  const buildRequestWithKey = async (privKey, payloadObj) => {
+  const buildRequestWithKeyPair = async (keyPair, payloadObj) => {
     const payload = JSON.stringify(payloadObj);
-    const platformSignature = await new ethers.Wallet(privKey).signMessage(payload);
-    return { payload, platformSignature };
+    const platformSignature = signPayloadWith(keyPair, payload);
+    return { payload, platformSignature, platformPublicKey: '0x' + Buffer.from(keyPair.publicKey).toString('hex') };
   };
   const platform3ListStatus = async () => {
-    const res = await httpPost('/api/admin/userId/list', await buildRequestWithKey(PLATFORM3_PRIVKEY, {}));
+    const res = await httpPost('/api/admin/userId/list', await buildRequestWithKeyPair(PLATFORM3_KEYPAIR, {}));
     return res.status;
   };
   const mainLogsTail = () => {
@@ -4410,8 +4424,8 @@ async function testContractMigrationAndPin() {
     cache: { refreshInterval: 5000 },
   });
   await (await contractB.updateRuntimeParams(baseParams, { nonce: await nextNonce() })).wait();
-  await (await contractB.addPlatformAddress(PLATFORM_ADDRESS, { nonce: await nextNonce() })).wait();
-  await (await contractB.addPlatformAddress(PLATFORM3_ADDRESS, { nonce: await nextNonce() })).wait();
+  await (await contractB.addPlatformPublicKey(PLATFORM_PUBLIC_KEY, { nonce: await nextNonce() })).wait();
+  await (await contractB.addPlatformPublicKey(PLATFORM3_PUBLIC_KEY, { nonce: await nextNonce() })).wait();
 
   // ---- 迁移前：平台3 不在 A 的白名单 → 被拒 ----
   assert((await platform3ListStatus()) !== 200, 'migration: platform3 rejected before migration (not on A whitelist)');
@@ -4467,7 +4481,7 @@ async function main() {
     console.log('  + WalletTrustContract tests');
   }
   console.log('==================================================');
-  console.log(`Platform address: ${PLATFORM_ADDRESS}`);
+  console.log(`Platform address: ${PLATFORM_PUBLIC_KEY_HASH}`);
   console.log(`P256 pubkey X: ${PUBLIC_KEY_X.toString('hex').substring(0, 16)}...`);
   console.log(`P256 pubkey Y: ${PUBLIC_KEY_Y.toString('hex').substring(0, 16)}...`);
 
@@ -4515,7 +4529,7 @@ async function main() {
       console.log('\n[Setup] Setting up WalletTrustContract...');
       try {
         execSync(
-          `${path.join(__dirname, 'setup-contract.sh')} ${PLATFORM_ADDRESS}`,
+          `${path.join(__dirname, 'setup-contract.sh')} ${PLATFORM_PUBLIC_KEY}`,
           { stdio: 'inherit', timeout: 120000 }
         );
         console.log('[Setup] Contract setup completed');
@@ -4529,7 +4543,6 @@ async function main() {
     setupDockerNetwork();
 
     // 如果有合约，将合约地址注入 enclave 启动配置
-    // start-enclave.sh 通过 .manifest-patch.py 注入 PLATFORM_WHITELIST
     // 合约地址通过 .env.contract 文件传递给 TEE（需要 start-enclave.sh 支持）
     // 当前实现：合约地址通过环境变量传入容器
     const contractEnvForEnclave = {};

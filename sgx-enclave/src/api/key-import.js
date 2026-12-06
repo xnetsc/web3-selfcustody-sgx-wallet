@@ -11,7 +11,7 @@
  *
  * 两步操作均强制要求用户 WebAuthn Passkey 签名，平台无法绕过用户授权静默导入私钥。
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * userIntentJson 规范：
@@ -55,12 +55,12 @@ export class KeyImportHandler {
    *
    * userIntentJson: { purpose: "key_import_init", userId, importType }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>} 响应含 keyType 字段标明密钥交换类型
    */
   async handleInit(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[KeyImport] handleInit: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -84,7 +84,7 @@ export class KeyImportHandler {
 
     // 3. 授权验证：应急授权（治理）或强制用户 WebAuthn 签名，平台不得绕过
     if (request.emergencyAuthorizationJson) {
-      await this._verifyEmergency(request, whitelistResult.address, 'handleInit', {
+      await this._verifyEmergency(request, whitelistResult.publicKeyHash, 'handleInit', {
         importType: request.importType,
       });
       console.log(`[KeyImport] handleInit: emergency authorization verification passed`);
@@ -149,12 +149,12 @@ export class KeyImportHandler {
    * - walletId：防止平台替换 walletId 覆盖已有钱包（null 表示不指定）
    * - chains：防止平台替换链列表导致派生不同地址（null 表示不指定）
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, walletId?: string, addresses?: Object[], results?: Object[], sharedWalletIds?: Object<string,string> }>}
    */
   async handleComplete(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[KeyImport] handleComplete: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -191,7 +191,7 @@ export class KeyImportHandler {
       emergencyTargetUserId = session.userId;
       emergencyImportType = session.importType;
       const actualChains = (request.chains || []).map((c) => (c && typeof c === 'object' ? c.chainId : c));
-      emergencyCtx = await this._verifyEmergency(request, whitelistResult.address, 'handleComplete', {
+      emergencyCtx = await this._verifyEmergency(request, whitelistResult.publicKeyHash, 'handleComplete', {
         importType: session.importType,
         ...(request.chains ? { chains: actualChains } : {}),
       }, emergencyTargetUserId);
@@ -234,7 +234,7 @@ export class KeyImportHandler {
         const usedCount = await this._emergency.recordUse(emergencyCtx.auth, uid, 'key_import');
         const uidWalletId = result.sharedWalletIds ? result.sharedWalletIds[uid] : result.walletId;
         emergencyExecutionLogs.push(await this._emergency.recordExecution(emergencyCtx, {
-          platformAddress: whitelistResult.address,
+          platformPublicKeyHash: whitelistResult.publicKeyHash,
           userId: uid,
           operation: 'key_import',
           executionIndex: usedCount,
@@ -277,21 +277,21 @@ export class KeyImportHandler {
   /**
    * 应急授权校验（payload 携带 emergencyAuthorizationJson 时替代用户意图签名）
    * @param {Object} request - 解析后的 payload
-   * @param {string} platformAddress - 平台信封地址
+   * @param {string} platformPublicKeyHash - 平台信封公钥哈希
    * @param {string} callerName
    * @param {Object} actualParams - 本次实际参数（与 policy 声明比对）
    * @param {string} [targetUserId] - 目标用户，缺省取 request.userId
    * @returns {Promise<Object>} EmergencyAuthorizer.verify 的批准结果
    * @private
    */
-  async _verifyEmergency(request, platformAddress, callerName, actualParams, targetUserId) {
+  async _verifyEmergency(request, platformPublicKeyHash, callerName, actualParams, targetUserId) {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
     const result = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,
       signature: request.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation: 'key_import',
       userId: targetUserId || request.userId,
       actualParams,

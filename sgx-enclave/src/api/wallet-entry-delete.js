@@ -2,7 +2,7 @@
  * 单个逻辑钱包删除 API
  * 按 address 精确删除钱包容器内的单个逻辑钱包
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * payload 中需要携带：
@@ -44,12 +44,12 @@ export class WalletEntryDeleteHandler {
    *   walletId, address
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, walletId: string, address: string }>}
    */
   async handleDelete(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[WalletEntryDelete] handleDelete: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -74,7 +74,7 @@ export class WalletEntryDeleteHandler {
       const result = await this._emergency.verify({
         authorizationJson: request.emergencyAuthorizationJson,
         signature: request.emergencySignature,
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         operation: 'wallet_entry_delete',
         userId: request.userId,
         actualParams: { walletId: request.walletId, address: request.address },
@@ -88,7 +88,7 @@ export class WalletEntryDeleteHandler {
       await this._wallet.deleteWalletEntry(request.userId, request.walletId, request.address);
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, request.userId, 'wallet_entry_delete');
       const executionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         userId: request.userId,
         operation: 'wallet_entry_delete',
         executionIndex: usedCount,

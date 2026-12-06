@@ -18,12 +18,14 @@ Except for `/api/enclave/info`, the HTTP body of all endpoints is:
 ```json
 {
   "payload": "<JSON string>",
-  "platformSignature": "<EIP-191 secp256k1 signature>"
+  "platformSignature": "<ML-DSA-65 signature>",
+  "platformPublicKey": "<ML-DSA-65 public key>"
 }
 ```
 
 - `payload`: JSON string (type string, not object). Each endpoint parses the payload into different fields; see the **payload field definitions** for each endpoint.
-- `platformSignature`: Platform's EIP-191 `personal_sign` signature over `payload`. Hex format with `0x` prefix, 132 characters. The server recovers the signer address via `ethers.verifyMessage(payload, platformSignature)` and verifies whether that address is in the on-chain whitelist contract.
+- `platformSignature`: The platform's ML-DSA-65 signature over the raw `payload` string bytes. Hex format (3309 bytes). The platform signature is purely an identity authentication: the server verifies the signature against `platformPublicKey` and checks whether `keccak256(platformPublicKey)` is in the platform whitelist of the on-chain contract. That hash is the platform's identity handle — wherever an authorization names its grantee, it names this hash.
+- `platformPublicKey`: The platform's ML-DSA-65 public key. Hex format (1952 bytes). ML-DSA signatures do not recover the public key, so the key travels with the request.
 
 After signature verification, the server executes `request = JSON.parse(payload)` and subsequent business logic reads fields from the parsed object.
 
@@ -32,7 +34,8 @@ After signature verification, the server executes `request = JSON.parse(payload)
 ```bash
 curl -X POST http://localhost:3000/api/<endpoint>   -H "Content-Type: application/json"   -d '{
     "payload": "{\"field1\":\"value1\",\"field2\":\"value2\"}",
-    "platformSignature": "0xabc123...signature_hex"
+    "platformSignature": "0xabc123...signature_hex",
+    "platformPublicKey": "0xabc123...public_key_hex"
   }'
 ```
 
@@ -231,7 +234,8 @@ webauthnSignature = Passkey.sign(intentHash)
 ```json
 {
   "payload": "{\"purpose\":\"register\",\"userId\":\"user-xxx\"}",
-  "platformSignature": "0x..."
+  "platformSignature": "0x...",
+  "platformPublicKey": "0x..."
 }
 ```
 
@@ -240,7 +244,8 @@ webauthnSignature = Passkey.sign(intentHash)
 ```json
 {
   "payload": "{\"purpose\":\"wallet_create\",\"userId\":\"user-xxx\",\"credentialId\":\"cred-xxx\"}",
-  "platformSignature": "0x..."
+  "platformSignature": "0x...",
+  "platformPublicKey": "0x..."
 }
 ```
 
@@ -543,7 +548,7 @@ Query the cumulative usage and status of an authorization.
 |-------|------|-------------|
 | `authorizationId` | string | Authorization ID |
 | `userId` | string | User ID |
-| `grantee` | string | Grantee address |
+| `grantee` | string | Grantee platform public key hash |
 | `status` | string | Status: `active` / `revoked` / `expired` / `exceeded` |
 | `totalAmountUsed` | string | Total cumulative amount used |
 | `totalCountUsed` | number | Total cumulative count used |
@@ -582,7 +587,7 @@ Two modes are supported, distinguished by whether the `transaction` object conta
 |-------|------|----------|-------------|
 | `userId` | string | Yes | User ID |
 | `authorizationId` | string | Yes | Authorization ID |
-| `grantee` | string[] | Yes | Grantee address array |
+| `grantee` | string[] | Yes | Grantee platform public key hash array |
 | `credentialId` | string | Yes | Passkey credential ID |
 | `scope` | object | Yes | Authorization scope (targetAddresses, signingWallets, tokenRestrictions, etc.) |
 | `timePolicy` | object | Yes | Time policy (deadline, cronWindows, etc.) |
@@ -944,7 +949,7 @@ Both modes are the same: data was already returned at init time; complete only d
 Query a single authorization original record for dispute evidence.
 
 The payload distinguishes two initiation methods:
-- **Platform-initiated**: Payload does not contain `credentialId`/`webauthnSignature`; the server verifies the platform address is in the authorization's grantee list
+- **Platform-initiated**: Payload does not contain `credentialId`/`webauthnSignature`; the server verifies the platform public key hash is in the authorization's grantee list
 - **User-initiated (platform relayed)**: Payload contains `credentialId` + `webauthnSignature`; additionally verifies the WebAuthn signature
 
 **Prerequisite Steps for user-initiated**:
@@ -970,7 +975,7 @@ The payload distinguishes two initiation methods:
 |-------|------|-------------|
 | `authorizationId` | string | Authorization ID |
 | `userId` | string | User ID |
-| `grantee` | string[] | Grantee address list |
+| `grantee` | string[] | Grantee platform public key hash list |
 | `authorizationJson` | object | Authorization original JSON |
 | `authorizationHash` | string | SHA256 hash of the authorization original (base64url) |
 | `createdAt` | string | Creation time (ISO 8601) |
@@ -1004,7 +1009,7 @@ List all authorization record summaries for the user, for dispute evidence. The 
 | `userId` | string | User ID |
 | `records` | array | Authorization record summary list |
 | `records[].authorizationId` | string | Authorization ID |
-| `records[].grantee` | string[] | Grantee address list |
+| `records[].grantee` | string[] | Grantee platform public key hash list |
 | `records[].authorizationHash` | string | SHA256 hash of the authorization original |
 | `records[].createdAt` | string | Creation time (ISO 8601) |
 
@@ -1062,7 +1067,7 @@ The routine revocation channel: the user signs a revocation statement, the platf
 **Revocation signature (identical to the contract's `revokeAuthorization`; the same signature can be forwarded or submitted on-chain)**:
 
 ```
-digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee address as 20 bytes)
+digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee public key hash as 32 bytes)
 ```
 
 Signed by the user's Passkey (P256). SGX checks that the submitted X/Y match the Passkey bound to `credentialId` and that the signature is valid; the outer platform signature only proves the forwarder is whitelisted and cannot substitute for the user's signature.
@@ -1073,7 +1078,7 @@ Signed by the user's Passkey (P256). SGX checks that the submitted X/Y match the
 |-------|------|----------|-------------|
 | `userId` | string | Yes | User ID |
 | `authorizationId` | string | Yes | Authorization ID to revoke |
-| `grantee` | string | Yes | Grantee platform address (bound into the revocation signature) |
+| `grantee` | string | Yes | Grantee platform public key hash (bound into the revocation signature) |
 | `credentialId` | string | Yes | Credential ID of the Passkey that signed the revocation |
 | `passkeyPubKeyX` / `passkeyPubKeyY` | string | Yes | Passkey P256 public key coordinates (bytes32 hex) |
 | `signatureR` / `signatureS` | string | Yes | P256 signature (bytes32 hex) |
@@ -1107,7 +1112,7 @@ Query the revocation records cached locally by SGX. **Public endpoint, no authen
 | `keys` | array | One of the three modes | Batch exact query: `[{ userId, authorizationId }, ...]`, **at most 5 keys per request; more is an error** |
 | `userId` | string | At least one key | User ID (part of the primary key) |
 | `authorizationId` | string | At least one key | Authorization ID (part of the primary key) |
-| `grantee` | string | No | Filter by grantee platform address |
+| `grantee` | string | No | Filter by grantee platform public key hash |
 | `source` | string | No | Filter by source: `platform` / `contract` |
 | `page` | number | No | List page number, starting from 1, default 1 |
 | `pageSize` | number | No | List page size, default 10, **minimum 1, maximum 10**; out-of-range values are rejected |

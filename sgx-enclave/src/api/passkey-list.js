@@ -2,7 +2,7 @@
  * Passkey 列表查询 API
  * 列出用户绑定的所有 Passkey
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  */
 
@@ -24,12 +24,12 @@ export class PasskeyListHandler {
    *
    * payload JSON: { userId }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ userId: string, passkeys: Object[] }>}
    */
   async handleList(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[PasskeyList] handleList: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);

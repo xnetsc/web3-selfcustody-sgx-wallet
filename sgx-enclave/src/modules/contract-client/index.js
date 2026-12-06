@@ -385,7 +385,7 @@ export class ContractClient {
 
     const platformWhitelist = Array.from(contract.platformWhitelist || []);
     const platformWhitelistSet = new Set(
-      platformWhitelist.map((addr) => addr.toLowerCase())
+      platformWhitelist.map((keyHash) => keyHash.toLowerCase())
     );
 
     const enclaveWhitelist = Array.from(contract.enclaveWhitelist || []);
@@ -560,17 +560,17 @@ export class ContractClient {
   // ===== 平台白名单查询（缓存，O(1)） =====
 
   /**
-   * 检查平台地址是否在白名单（从缓存 Set 中查找，O(1)）
-   * @param {string} address - 以太坊地址
+   * 检查平台公钥哈希是否在白名单（从缓存 Set 中查找，O(1)）
+   * @param {string} publicKeyHash - 平台 ML-DSA 公钥的 keccak256 哈希（0x hex）
    * @returns {boolean}
    */
-  isPlatformWhitelisted(address) {
+  isPlatformWhitelisted(publicKeyHash) {
     this._ensureInitialized();
-    return this._cache.platformWhitelistSet.has(address.toLowerCase());
+    return this._cache.platformWhitelistSet.has(publicKeyHash.toLowerCase());
   }
 
   /**
-   * 获取所有平台白名单地址（缓存）
+   * 获取所有平台白名单条目（公钥哈希，缓存）
    * @returns {string[]}
    */
   getPlatformWhitelist() {
@@ -727,19 +727,19 @@ export class ContractClient {
    *
    * @param {string} userId - 用户 ID
    * @param {string} authorizationId - 授权 ID
-   * @param {string} granteeAddress - 请求发起人的平台地址
+   * @param {string} grantee - 请求发起人平台的公钥哈希
    * @returns {Promise<{ authorized: boolean, reason: string }>}
    */
   /**
    * @param {Object} [options]
    * @param {boolean} [options.allowContractUnavailable=false] - 合约不可达时是否放行撤销检查
    */
-  async checkAuthorization(userId, authorizationId, granteeAddress, options = {}) {
+  async checkAuthorization(userId, authorizationId, grantee, options = {}) {
     this._ensureInitialized();
-    console.log(`[ContractClient] checkAuthorization: userId=${userId}, authorizationId=${authorizationId}, grantee=${granteeAddress}, allowContractUnavailable=${!!options.allowContractUnavailable}`);
+    console.log(`[ContractClient] checkAuthorization: userId=${userId}, authorizationId=${authorizationId}, grantee=${grantee}, allowContractUnavailable=${!!options.allowContractUnavailable}`);
 
     // 1. 检查 grantee 是否在平台白名单（必要条件）
-    if (!this.isPlatformWhitelisted(granteeAddress)) {
+    if (!this.isPlatformWhitelisted(grantee)) {
       console.log(`[ContractClient] checkAuthorization: REJECTED - grantee not in whitelist`);
       return { authorized: false, reason: 'Grantee not in platform whitelist' };
     }

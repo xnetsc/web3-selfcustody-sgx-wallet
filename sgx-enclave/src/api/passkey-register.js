@@ -53,7 +53,7 @@
  *   6. 验证已有 Passkey 的签名（使用 expectedExistingChallenge 作为 expectedChallenge）
  *   7. 消费 challenge1（从 DB 删除）
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  */
 
@@ -153,12 +153,12 @@ export class PasskeyRegisterHandler {
    *   - existingWebauthnSignature：已有 Passkey 的签名（challenge = SHA256(challenge1 + newCredentialId + newPublicKeyCose)）
    *   - 服务端验证两个签名，确保新 Passkey 的公钥和 ID 未被中途替换
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, userId: string, credentialId: string, isFirstPasskey: boolean, frozen?: boolean, freezeUntil?: string }>}
    */
   async handleComplete(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[PasskeyRegister] handleComplete: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -383,7 +383,7 @@ export class PasskeyRegisterHandler {
       const emgResult = await this._emergency.verify({
         authorizationJson: request.emergencyAuthorizationJson,
         signature: request.emergencySignature,
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         operation: 'passkey_bind',
         userId: finalUserId,
         actualParams: { newPubKeyHash },
@@ -492,7 +492,7 @@ export class PasskeyRegisterHandler {
     if (emergencyCtx) {
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, finalUserId, 'passkey_bind');
       emergencyExecutionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         userId: finalUserId,
         operation: 'passkey_bind',
         executionIndex: usedCount,

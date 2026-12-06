@@ -128,7 +128,7 @@ function setup() {
   const ledgerHandler = new LedgerHandler({
     whitelistVerifier: {
       verifyRequest: (payload, signature) => signature === 'platform-ok'
-        ? { valid: true, address: '0x1111111111111111111111111111111111111111' }
+        ? { valid: true, publicKeyHash: '0x' + '11'.repeat(32) }
         : { valid: false, reason: 'bad platform signature' },
     },
     ledgerService, ledgerDepositService: deposits, ledgerWithdrawalService: withdrawals, contractClient: contract,

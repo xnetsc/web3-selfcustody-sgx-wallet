@@ -26,7 +26,7 @@ export const EXECUTION_LOG_HASH_FIELDS = [
   'authHash',
   'operatorUserId',
   'operatorPubKeyHash',
-  'platformAddress',
+  'platformPublicKeyHash',
   'targetUserId',
   'operation',
   'executionIndex',

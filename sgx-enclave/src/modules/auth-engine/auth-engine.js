@@ -53,7 +53,8 @@ export class AuthEngine {
    * 执行完整的 14 项授权验证
    *
    * @param {Object} request - 签名请求
-   * @param {string} request.platformSignature - 平台 secp256k1 签名（十六进制，含 0x 前缀）
+   * @param {string} request.platformSignature - 平台 ML-DSA-65 签名（十六进制）
+   * @param {string} request.platformPublicKey - 平台 ML-DSA-65 公钥（十六进制）
    * @param {string} request.payload - 请求体（被平台签名的原始数据）
    * @param {Object} request.authorization - 授权 JSON
    * @param {Object} request.transaction - 交易信息
@@ -71,25 +72,25 @@ export class AuthEngine {
     console.log(`[AuthEngine] verify: userId=${auth.userId}, authorizationId=${auth.authorizationId}, chainId=${tx.chainId}, toAddress=${tx.toAddress}`);
 
     // ===== 第 1 项：验证平台请求签名（公钥在合约白名单中） =====
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[AuthEngine] verify: REJECTED at step 1 - ${whitelistResult.reason}`);
       return { approved: false, step: 1, reason: whitelistResult.reason };
     }
-    console.log(`[AuthEngine] verify: step 1 passed, platformAddress=${whitelistResult.address}`);
-    const platformAddress = whitelistResult.address;
+    console.log(`[AuthEngine] verify: step 1 passed, platformPublicKeyHash=${whitelistResult.publicKeyHash}`);
+    const platformPublicKeyHash = whitelistResult.publicKeyHash;
 
     // ===== 第 2 项：解析授权信息，验证结构完整性 + grantee 匹配 =====
     const parseResult = parseAuthorization(auth);
     if (!parseResult.valid) {
       return { approved: false, step: 2, reason: parseResult.reason };
     }
-    // 检查 grantee 数组与平台地址匹配（支持 "*" 通配符）
+    // 检查 grantee 数组与平台公钥哈希匹配（支持 "*" 通配符）
     const granteeList = Array.isArray(auth.grantee) ? auth.grantee : [auth.grantee];
-    const granteeMatch = granteeList.some((g) => addressMatch(g, platformAddress));
+    const granteeMatch = granteeList.some((g) => addressMatch(g, platformPublicKeyHash));
     if (!granteeMatch) {
       console.log(`[AuthEngine] verify: REJECTED at step 2 - grantee mismatch`);
-      return { approved: false, step: 2, reason: 'Grantee does not match platform address' };
+      return { approved: false, step: 2, reason: 'Grantee does not match platform public key hash' };
     }
 
     // ===== 第 3 项：校验 Passkey 绑定在该 userId 下 =====

@@ -11,7 +11,7 @@
  * 读操作（list）仅需：
  *   1. 平台白名单签名验证
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * 写操作 payload 中需要携带：
@@ -56,7 +56,7 @@ export class WalletCrudHandler {
    *   walletId?, chains, mnemonicStrength?
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, walletId: string, addresses: Object[] }>}
    */
   async handleCreate(request) {
@@ -70,7 +70,7 @@ export class WalletCrudHandler {
     // 2. 验证授权：应急授权（治理）或用户 WebAuthn 签名 + userIntent 业务参数比对
     let emergencyCtx = null;
     if (request.emergencyAuthorizationJson) {
-      emergencyCtx = await this._verifyEmergency(request, parsed.platformAddress, 'handleCreate', 'wallet_create', {
+      emergencyCtx = await this._verifyEmergency(request, parsed.platformPublicKeyHash, 'handleCreate', 'wallet_create', {
         chains: request.chains,
         mnemonicStrength: request.mnemonicStrength ?? null,
       });
@@ -104,7 +104,7 @@ export class WalletCrudHandler {
     if (emergencyCtx) {
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, request.userId, 'wallet_create');
       executionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: parsed.platformAddress,
+        platformPublicKeyHash: parsed.platformPublicKeyHash,
         userId: request.userId,
         operation: 'wallet_create',
         executionIndex: usedCount,
@@ -131,7 +131,7 @@ export class WalletCrudHandler {
    *   walletId
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, walletId: string }>}
    */
   async handleDelete(request) {
@@ -145,7 +145,7 @@ export class WalletCrudHandler {
     // 2. 验证授权：应急授权（治理）或用户 WebAuthn 签名 + userIntent 业务参数比对
     let emergencyCtx = null;
     if (request.emergencyAuthorizationJson) {
-      emergencyCtx = await this._verifyEmergency(request, parsed.platformAddress, 'handleDelete', 'wallet_delete', {
+      emergencyCtx = await this._verifyEmergency(request, parsed.platformPublicKeyHash, 'handleDelete', 'wallet_delete', {
         walletId: request.walletId,
       });
     } else {
@@ -165,7 +165,7 @@ export class WalletCrudHandler {
     if (emergencyCtx) {
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, request.userId, 'wallet_delete');
       executionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: parsed.platformAddress,
+        platformPublicKeyHash: parsed.platformPublicKeyHash,
         userId: request.userId,
         operation: 'wallet_delete',
         executionIndex: usedCount,
@@ -186,7 +186,7 @@ export class WalletCrudHandler {
    *
    * payload JSON: { userId }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, wallets: Object[] }>}
    */
   async handleList(request) {
@@ -217,7 +217,7 @@ export class WalletCrudHandler {
    *   credentialIdsToDelete
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, deletedCount: number, accountDeleted: boolean }>}
    */
   async handleDeletePasskey(request) {
@@ -235,7 +235,7 @@ export class WalletCrudHandler {
     // 2. 验证授权：应急授权（治理）或用户 WebAuthn 签名 + userIntent 业务参数比对
     let emergencyCtx = null;
     if (request.emergencyAuthorizationJson) {
-      emergencyCtx = await this._verifyEmergency(request, parsed.platformAddress, 'handleDeletePasskey', 'passkey_delete', {
+      emergencyCtx = await this._verifyEmergency(request, parsed.platformPublicKeyHash, 'handleDeletePasskey', 'passkey_delete', {
         credentialIdsToDelete: request.credentialIdsToDelete,
       });
     } else {
@@ -256,7 +256,7 @@ export class WalletCrudHandler {
     if (emergencyCtx) {
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, request.userId, 'passkey_delete');
       executionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: parsed.platformAddress,
+        platformPublicKeyHash: parsed.platformPublicKeyHash,
         userId: request.userId,
         operation: 'passkey_delete',
         executionIndex: usedCount,
@@ -277,7 +277,7 @@ export class WalletCrudHandler {
 
   /**
    * 验证平台白名单签名 + 解析 payload，返回解析后的业务对象
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @param {string} callerName - 调用方名称（日志用）
    * @returns {Object} 解析后的业务参数对象
    */
@@ -286,18 +286,18 @@ export class WalletCrudHandler {
   }
 
   /**
-   * 同 _verifyAndParse，但同时返回平台信封签名恢复出的地址
+   * 同 _verifyAndParse，但同时返回平台信封验签得到的公钥哈希
    * （应急授权校验需要拿它与授权的 grantee 比对）
-   * @returns {{ body: Object, platformAddress: string }}
+   * @returns {{ body: Object, platformPublicKeyHash: string }}
    */
   _verifyAndParseEx(request, callerName) {
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[WalletCrud] ${callerName}: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
     }
     try {
-      return { body: JSON.parse(request.payload), platformAddress: whitelistResult.address };
+      return { body: JSON.parse(request.payload), platformPublicKeyHash: whitelistResult.publicKeyHash };
     } catch (err) {
       throw new Error('Invalid payload: must be valid JSON');
     }
@@ -306,20 +306,20 @@ export class WalletCrudHandler {
   /**
    * 应急授权校验（payload 携带 emergencyAuthorizationJson 时替代用户意图签名）
    * @param {Object} request - 解析后的 payload
-   * @param {string} platformAddress - 平台信封地址
+   * @param {string} platformPublicKeyHash - 平台信封公钥哈希
    * @param {string} callerName
    * @param {string} operation - 操作名
    * @param {Object} actualParams - 本次实际参数（与 policy 声明比对）
    * @returns {Promise<Object>} EmergencyAuthorizer.verify 的批准结果
    */
-  async _verifyEmergency(request, platformAddress, callerName, operation, actualParams) {
+  async _verifyEmergency(request, platformPublicKeyHash, callerName, operation, actualParams) {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
     const result = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,
       signature: request.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation,
       userId: request.userId,
       actualParams,

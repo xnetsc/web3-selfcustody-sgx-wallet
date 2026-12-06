@@ -21,13 +21,13 @@ export const CONTRACT_ABI = [
   'function getEnclaveIdentityProof(uint256 id) view returns (bytes)',
   'function getActiveEnclaveIdentityByPubKey(bytes pqcPublicKey) view returns (uint256 entryId, bytes32 mrenclave, bytes32 mrsigner, uint16 isvprodid, uint16 isvsvn, uint8 status)',
 
-  // ===== 平台白名单 =====
-  'function getPlatformWhitelist() view returns (address[])',
-  'function isPlatformWhitelisted(address) view returns (bool)',
+  // ===== 平台白名单（条目是平台 ML-DSA 公钥的 keccak256 哈希） =====
+  'function getPlatformWhitelist() view returns (bytes32[])',
+  'function isPlatformWhitelisted(bytes32) view returns (bool)',
 
   // ===== 授权撤销 =====
   'function isAuthorizationRevoked(string, string) view returns (bool)',
-  'function getRevokedAuthorizations(string) view returns (tuple(string authorizationId, address grantee, bytes32 passkeyPubKeyX, bytes32 passkeyPubKeyY, uint256 revokedAt)[])',
+  'function getRevokedAuthorizations(string) view returns (tuple(string authorizationId, bytes32 grantee, bytes32 passkeyPubKeyX, bytes32 passkeyPubKeyY, uint256 revokedAt)[])',
 
   // ===== Passkey 恢复 =====
   'function passkeyRecoveryExists(string, bytes32) view returns (bool)',
@@ -36,7 +36,7 @@ export const CONTRACT_ABI = [
   // ===== 治理 Passkey 指定 + 应急授权（SGX 每次执行实时查询，不走缓存） =====
   'function isGovernancePasskey(string, bytes32) view returns (bool)',
   'function emergencyAuthorizationExists(string) view returns (bool)',
-  'function getEmergencyAuthorization(string) view returns (bytes32 authHash, string operatorUserId, bytes32 operatorPubKeyHash, address grantee, uint256 createdAt, uint256 expiresAt, bool revoked, bool exists)',
+  'function getEmergencyAuthorization(string) view returns (bytes32 authHash, string operatorUserId, bytes32 operatorPubKeyHash, bytes32 grantee, uint256 createdAt, uint256 expiresAt, bool revoked, bool exists)',
 
   // ===== 账本指定 + 出金目标配置 + 链读链配置（SGX 实时查询，不走缓存） =====
   'function getLedger(string) view returns (string ownerUserId, bytes32 ownerPubKeyHash, bool enabled, bool exists)',

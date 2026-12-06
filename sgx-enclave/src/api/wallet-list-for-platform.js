@@ -29,12 +29,12 @@ export class WalletListForPlatformHandler {
   /**
    * 处理管理员获取用户授权ID列表请求
    *
-   * @param {Object} request - HTTP请求体 { payload, platformSignature }
+   * @param {Object} request - HTTP请求体 { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, users?: Array<{ userId: string, authorizationIds: Array<string> }>, totalUsers?: number, page?: number, pageSize?: number, totalPages?: number, reason?: string }>}
    */
   async handleListAll(request) {
     // 1. 验证平台白名单签名 + 解析 payload
-    const whitelistResult = this._authEngine._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._authEngine._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
     }

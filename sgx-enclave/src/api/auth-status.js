@@ -2,7 +2,7 @@
  * 授权状态查询 API
  * 查询授权的累计用量、状态（active/revoked/expired/exceeded）
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  */
 
@@ -24,12 +24,12 @@ export class AuthStatusHandler {
    *
    * payload JSON: { userId, authorizationId }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>}
    */
   async handleGetStatus(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[AuthStatus] handleGetStatus: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);

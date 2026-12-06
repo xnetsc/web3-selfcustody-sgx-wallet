@@ -10,7 +10,7 @@
  *
  * 过滤与分页：
  *   - 过滤字段（全部等值精确匹配）：authorizationId、userId（目标用户）、
- *     operatorUserId、operation（必须是已知操作名）、platformAddress、
+ *     operatorUserId、operation（必须是已知操作名）、platformPublicKeyHash、
  *     result、entryHash（条目哈希，即条目身份）、fromCreatedAt / toCreatedAt
  *     （ISO 时间范围）
  *   - 分页：page 从 1 开始（默认 1），pageSize 默认 10、范围 1–100，
@@ -84,7 +84,7 @@ export class EmergencyLogQueryHandler {
       targetUserId: query.targetUserId !== undefined ? query.targetUserId : query.userId,
       operatorUserId: query.operatorUserId,
       operation: query.operation,
-      platformAddress: query.platformAddress,
+      platformPublicKeyHash: query.platformPublicKeyHash,
       result: query.result,
       entryHash: query.entryHash,
       fromCreatedAt: query.fromCreatedAt,

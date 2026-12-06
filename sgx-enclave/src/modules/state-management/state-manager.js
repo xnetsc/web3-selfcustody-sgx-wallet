@@ -44,7 +44,7 @@ function _executionLogFromRow(row) {
     authHash: row.auth_hash,
     operatorUserId: row.operator_user_id,
     operatorPubKeyHash: row.operator_pub_key_hash,
-    platformAddress: row.platform_address,
+    platformPublicKeyHash: row.platform_public_key_hash,
     targetUserId: row.target_user_id,
     operation: row.operation,
     executionIndex: row.execution_index,
@@ -112,7 +112,7 @@ export class StateManager {
    * 获取或创建授权状态（首次签名请求时自动创建）
    * @param {string} authorizationId - 授权 ID
    * @param {string} userId - 用户 ID
-   * @param {string} [grantee] - 被授权平台地址（首次创建时必须提供）
+   * @param {string} [grantee] - 被授权平台公钥哈希（首次创建时必须提供）
    * @returns {Promise<Object>} 授权状态记录
    */
   async getOrCreateState(authorizationId, userId, grantee) {
@@ -406,7 +406,7 @@ export class StateManager {
    * 保存授权原文记录（幂等，重复保存同一 (userId, authorizationId) 不报错）
    * @param {string} userId - 用户 ID
    * @param {string} authorizationId - 授权 ID
-   * @param {string[]} grantee - 被授权平台地址数组
+   * @param {string[]} grantee - 被授权平台公钥哈希数组
    * @param {Object} authorizationJson - 完整授权 JSON 对象
    * @param {string} authorizationHash - 授权 JSON 的 SHA256 哈希（base64url）
    */
@@ -694,7 +694,7 @@ export class StateManager {
    * @param {Object} record
    * @param {string} record.userId
    * @param {string} record.authorizationId
-   * @param {string} [record.grantee] - 被授权平台地址（单个）
+   * @param {string} [record.grantee] - 被授权平台公钥哈希（单个）
    * @param {'platform'|'contract'} record.source - 记录来源
    * @param {string} [record.revokedAt] - 撤销发生时间（ISO），缺省为当前单调时间
    * @param {string} [record.authorizationExpiresAt] - 被撤销授权的到期时间（ISO）
@@ -924,7 +924,7 @@ export class StateManager {
    * 里可见（verifyExecutionLogChain 可检出），不会静默丢条目。
    * @param {Object} conn - createConnProxy 代理
    * @param {Object} entry - { authorizationId, authHash, operatorUserId, operatorPubKeyHash,
-   *   platformAddress, targetUserId, operation, executionIndex, detail?, result?, outcome? }
+   *   platformPublicKeyHash, targetUserId, operation, executionIndex, detail?, result?, outcome? }
    *   detail/outcome 只允许非敏感摘要，严禁私钥/助记词/加密载荷/签名原文
    * @returns {Object} 完整日志条目（detail/outcome 为对象形态）
    */
@@ -945,7 +945,7 @@ export class StateManager {
       authHash: entry.authHash,
       operatorUserId: entry.operatorUserId,
       operatorPubKeyHash: entry.operatorPubKeyHash,
-      platformAddress: entry.platformAddress,
+      platformPublicKeyHash: entry.platformPublicKeyHash,
       targetUserId: entry.targetUserId,
       operation: entry.operation,
       executionIndex: entry.executionIndex,
@@ -961,10 +961,10 @@ export class StateManager {
     conn.query(
       `INSERT INTO emergency_execution_logs
        (entry_hash, created_at, authorization_id, auth_hash, operator_user_id, operator_pub_key_hash,
-        platform_address, target_user_id, operation, execution_index, detail, result, outcome, prev_hash, _hlc)
+        platform_public_key_hash, target_user_id, operation, execution_index, detail, result, outcome, prev_hash, _hlc)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [entryHash, createdAt, entry.authorizationId, entry.authHash, entry.operatorUserId, entry.operatorPubKeyHash,
-       entry.platformAddress, entry.targetUserId, entry.operation, entry.executionIndex,
+       entry.platformPublicKeyHash, entry.targetUserId, entry.operation, entry.executionIndex,
        detailJson, result, outcomeJson, prevHash, ts]
     );
 
@@ -995,7 +995,7 @@ export class StateManager {
    * @param {string} [filter.targetUserId]
    * @param {string} [filter.operatorUserId]
    * @param {string} [filter.operation]
-   * @param {string} [filter.platformAddress]
+   * @param {string} [filter.platformPublicKeyHash]
    * @param {string} [filter.result]
    * @param {string} [filter.entryHash] - 按条目哈希精确查一条
    * @param {string} [filter.fromCreatedAt] - created_at >= 该 ISO 时间
@@ -1018,7 +1018,7 @@ export class StateManager {
     addEq('target_user_id', filter.targetUserId);
     addEq('operator_user_id', filter.operatorUserId);
     addEq('operation', filter.operation);
-    addEq('platform_address', filter.platformAddress);
+    addEq('platform_public_key_hash', filter.platformPublicKeyHash);
     addEq('result', filter.result);
     addEq('entry_hash', filter.entryHash);
     if (filter.fromCreatedAt) {

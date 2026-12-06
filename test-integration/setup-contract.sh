@@ -9,8 +9,8 @@
 #   5. 将合约地址写入 .env.contract（供测试脚本读取）
 #
 # 用法：
-#   ./setup-contract.sh <PLATFORM_ADDRESS>
-#   ./setup-contract.sh <PLATFORM_ADDRESS> --keep-node   # 保留 Hardhat 节点（测试结束后手动停止）
+#   ./setup-contract.sh <PLATFORM_PUBLIC_KEY>
+#   ./setup-contract.sh <PLATFORM_PUBLIC_KEY> --keep-node   # 保留 Hardhat 节点（测试结束后手动停止）
 #
 # 输出环境变量文件：
 #   test-integration/.env.contract
@@ -30,19 +30,19 @@ CONTRACTS_DIR="$PROJECT_ROOT/contracts"
 ENV_CONTRACT_FILE="$SCRIPT_DIR/.env.contract"
 HARDHAT_PID_FILE="$SCRIPT_DIR/.hardhat.pid"
 
-PLATFORM_ADDRESS="$1"
+PLATFORM_PUBLIC_KEY="$1"
 KEEP_NODE=false
 if [ "$2" = "--keep-node" ]; then
     KEEP_NODE=true
 fi
 
-if [ -z "$PLATFORM_ADDRESS" ]; then
-    echo "[setup-contract] 错误: 必须提供 PLATFORM_ADDRESS 参数"
-    echo "用法: $0 <PLATFORM_ADDRESS> [--keep-node]"
+if [ -z "$PLATFORM_PUBLIC_KEY" ]; then
+    echo "[setup-contract] 错误: 必须提供 PLATFORM_PUBLIC_KEY 参数"
+    echo "用法: $0 <PLATFORM_PUBLIC_KEY> [--keep-node]"
     exit 1
 fi
 
-echo "[setup-contract] PLATFORM_ADDRESS=$PLATFORM_ADDRESS"
+echo "[setup-contract] PLATFORM_PUBLIC_KEY=${PLATFORM_PUBLIC_KEY:0:40}..."
 echo "[setup-contract] KEEP_NODE=$KEEP_NODE"
 
 # ============================================================
@@ -222,9 +222,10 @@ const tx1 = await contract.updateRuntimeParams(runtimeParams, { nonce: nextNonce
 await tx1.wait();
 console.log("runtimeParams set (test mode: refreshInterval=5s)");
 
-const tx2 = await contract.addPlatformAddress(ownerWallet.address, { nonce: nextNonce() });
+const platformPublicKey = process.env.PLATFORM_PUBLIC_KEY;
+const tx2 = await contract.addPlatformPublicKey(platformPublicKey, { nonce: nextNonce() });
 await tx2.wait();
-console.log("Platform address added:", ownerWallet.address);
+console.log("Platform public key added, hash:", ethers.keccak256(ethers.getBytes(platformPublicKey)));
 
 const params = await contract.getRuntimeParams();
 const parsed = JSON.parse(params);
@@ -235,11 +236,10 @@ console.log("Verified platform whitelist:", whitelist.length, "entries");
 INIT_EOF
 
 # 使用 node 直接运行（不通过 npx hardhat run）
-CONTRACT_ADDRESS="$CONTRACT_ADDRESS" node "$INIT_SCRIPT"
+CONTRACT_ADDRESS="$CONTRACT_ADDRESS" PLATFORM_PUBLIC_KEY="$PLATFORM_PUBLIC_KEY" node "$INIT_SCRIPT"
 rm -f "$INIT_SCRIPT"
 
-# 额外：将测试用的 PLATFORM_ADDRESS 加入白名单
-# init-contract.js 已将 owner 地址加入白名单，这里再加入测试平台地址
+# 额外：确保测试平台公钥在白名单中（init 脚本已加入时这里只做校验）
 # 使用临时 Hardhat 脚本（通过 npx hardhat run 执行，确保 hardhat 环境正确加载）
 # 使用独立的 Node.js 脚本（不通过 npx hardhat run），避免 Hardhat ethers 插件的 resolveName bug
 TEMP_SCRIPT="$CONTRACTS_DIR/_add-platform-tmp.mjs"
@@ -251,7 +251,7 @@ import { dirname, join } from 'path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const contractAddress = process.env.CONTRACT_ADDRESS;
-const platformAddress = process.env.PLATFORM_ADDRESS;
+const platformPublicKey = process.env.PLATFORM_PUBLIC_KEY;
 const OWNER_PRIVKEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 
 const provider = new ethers.JsonRpcProvider('http://127.0.0.1:8545');
@@ -260,18 +260,19 @@ const ownerWallet = new ethers.Wallet(OWNER_PRIVKEY, provider);
 const artifact = JSON.parse(readFileSync(join(__dirname, 'artifacts/contracts/WalletTrustContract.sol/WalletTrustContract.json'), 'utf8'));
 const contract = new ethers.Contract(contractAddress, artifact.abi, ownerWallet);
 
-const isWhitelisted = await contract.isPlatformWhitelisted(platformAddress);
+const platformKeyHash = ethers.keccak256(ethers.getBytes(platformPublicKey));
+const isWhitelisted = await contract.isPlatformWhitelisted(platformKeyHash);
 if (!isWhitelisted) {
     const nonce = await provider.getTransactionCount(ownerWallet.address, 'latest');
-    const tx = await contract.addPlatformAddress(platformAddress, { nonce });
+    const tx = await contract.addPlatformPublicKey(platformPublicKey, { nonce });
     await tx.wait();
-    console.log('[setup-contract] 测试平台地址已加入白名单:', platformAddress);
+    console.log('[setup-contract] 测试平台公钥已加入白名单:', platformKeyHash);
 } else {
-    console.log('[setup-contract] 测试平台地址已在白名单:', platformAddress);
+    console.log('[setup-contract] 测试平台公钥已在白名单:', platformKeyHash);
 }
 SCRIPT_EOF
 
-CONTRACT_ADDRESS="$CONTRACT_ADDRESS" PLATFORM_ADDRESS="$PLATFORM_ADDRESS" \
+CONTRACT_ADDRESS="$CONTRACT_ADDRESS" PLATFORM_PUBLIC_KEY="$PLATFORM_PUBLIC_KEY" \
     node "$TEMP_SCRIPT"
 rm -f "$TEMP_SCRIPT"
 

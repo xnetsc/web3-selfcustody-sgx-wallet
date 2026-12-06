@@ -368,7 +368,7 @@ export const BUSINESS_TABLES = {
         // 条目身份即内容哈希 entry_hash，全网唯一且逐字一致，以它为同步键；
         // 表内不设自增 id（节点本地自增号在同步表里没有意义）
         keyColumns: ['entry_hash'],
-        dataColumns: ['entry_hash', 'created_at', 'authorization_id', 'auth_hash', 'operator_user_id', 'operator_pub_key_hash', 'platform_address', 'target_user_id', 'operation', 'execution_index', 'detail', 'result', 'outcome', 'prev_hash', '_hlc'],
+        dataColumns: ['entry_hash', 'created_at', 'authorization_id', 'auth_hash', 'operator_user_id', 'operator_pub_key_hash', 'platform_public_key_hash', 'target_user_id', 'operation', 'execution_index', 'detail', 'result', 'outcome', 'prev_hash', '_hlc'],
     },
     ledgers: {
         keyColumns: ['ledger_id'],

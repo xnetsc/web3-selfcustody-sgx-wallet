@@ -6,7 +6,7 @@
  * 参数字段（数据），由本校验器统一解释：
  *
  *   1. 结构解析（emergency-authorization-parser）
- *   2. grantee 与本次请求的平台信封地址严格相等（单一平台、无通配）
+ *   2. grantee 与本次请求的平台信封公钥哈希严格相等（单一平台、无通配）
  *   3. 目标用户不是治理方本人（应急授权只操作别人的钱包）
  *   4. 合约实时核查：按 authorizationId 精确查记录——不存在/已撤销/链上
  *      已过期一律拒绝；递进的授权全文与合约存储全文逐字一致；记录内的
@@ -192,14 +192,14 @@ export class EmergencyAuthorizer {
    * @param {Object} args
    * @param {string} args.authorizationJson - 授权 JSON 原始字符串（与上链全文逐字比对）
    * @param {Object} args.signature - 治理 Passkey 的 WebAuthn 签名对象
-   * @param {string} args.platformAddress - 本次请求平台信封签名恢复出的地址
+   * @param {string} args.platformPublicKeyHash - 本次请求平台信封验签得到的公钥哈希
    * @param {string} args.operation - 操作名（见 EMERGENCY_OPERATIONS）
    * @param {string} args.userId - 目标用户（被操作的钱包归属用户）
    * @param {Object} [args.actualParams] - 本次操作实际参数（与 policy 声明比对）
    * @param {Object} [args.tx] - operation=tx_sign 时的交易字段 { chainId, toAddress, fromAddress, amount, tokenAddress }
    * @returns {Promise<{ approved: boolean, reason?: string, auth?: Object, walletEntry?: Object, opPolicy?: Object, operatorPubKeyHash?: string }>}
    */
-  async verify({ authorizationJson, signature, platformAddress, operation, userId, actualParams = {}, tx = null }) {
+  async verify({ authorizationJson, signature, platformPublicKeyHash, operation, userId, actualParams = {}, tx = null }) {
     const reject = (reason) => {
       console.log(`[EmergencyAuthorizer] REJECTED operation=${operation}, userId=${userId}: ${reason}`);
       return { approved: false, reason };
@@ -209,7 +209,7 @@ export class EmergencyAuthorizer {
       return reject('emergencyAuthorizationJson is required and must be the raw JSON string');
     }
     if (!signature) return reject('emergencySignature is required');
-    if (!platformAddress) return reject('platform address is required');
+    if (!platformPublicKeyHash) return reject('platform public key hash is required');
 
     // 1. 结构解析
     let auth;
@@ -221,9 +221,9 @@ export class EmergencyAuthorizer {
     const parseResult = parseEmergencyAuthorization(auth);
     if (!parseResult.valid) return reject(parseResult.reason);
 
-    // 2. grantee 与平台信封地址严格相等
-    if (auth.grantee.toLowerCase() !== platformAddress.toLowerCase()) {
-      return reject('grantee does not match the requesting platform address');
+    // 2. grantee 与平台信封公钥哈希严格相等
+    if (auth.grantee.toLowerCase() !== platformPublicKeyHash.toLowerCase()) {
+      return reject('grantee does not match the requesting platform public key hash');
     }
 
     // 3. 只操作别人的钱包：目标用户不得是治理方本人
@@ -337,7 +337,7 @@ export class EmergencyAuthorizer {
    * 响应整体经 wrap 注入 attestation quote，条目哈希即成为度量材料）
    * @param {Object} verifyResult - verify() 的批准结果（取 auth/authHash/治理公钥哈希）
    * @param {Object} args
-   * @param {string} args.platformAddress - 执行平台地址（信封恢复）
+   * @param {string} args.platformPublicKeyHash - 执行平台的公钥哈希（信封验签）
    * @param {string} args.userId - 目标用户
    * @param {string} args.operation
    * @param {number} args.executionIndex - 本次是该 (授权,用户,操作) 的第几次执行
@@ -345,7 +345,7 @@ export class EmergencyAuthorizer {
    * @param {Object} [args.outcome] - 结果摘要（如 txHash、walletId、计数）
    * @returns {Promise<Object>} 完整日志条目（含 prevHash、entryHash）
    */
-  async recordExecution(verifyResult, { platformAddress, userId, operation, executionIndex, detail = {}, outcome = {} }) {
+  async recordExecution(verifyResult, { platformPublicKeyHash, userId, operation, executionIndex, detail = {}, outcome = {} }) {
     return this._state.appendExecutionLog({
       authorizationId: verifyResult.auth.authorizationId,
       // 日志 authHash 与合约记录统一为 0x hex 表示（verify 的 authHash 是
@@ -354,7 +354,7 @@ export class EmergencyAuthorizer {
       authHash: '0x' + Buffer.from(verifyResult.authHash, 'base64url').toString('hex'),
       operatorUserId: verifyResult.auth.operatorUserId,
       operatorPubKeyHash: verifyResult.operatorPubKeyHash,
-      platformAddress,
+      platformPublicKeyHash,
       targetUserId: userId,
       operation,
       executionIndex,

@@ -24,10 +24,10 @@ contract WalletTrustContract is Ownable {
         string description;
     }
 
-    /// @dev 撤销记录
+    /// @dev 撤销记录（grantee 是被授权平台的 ML-DSA 公钥哈希 keccak256(公钥)）
     struct RevocationRecord {
         string authorizationId;
-        address grantee;
+        bytes32 grantee;
         bytes32 passkeyPubKeyX;
         bytes32 passkeyPubKeyY;
         uint256 revokedAt;
@@ -112,11 +112,12 @@ contract WalletTrustContract is Ownable {
 
     // ============ 平台白名单 ============
 
-    /// @dev 平台公钥白名单（secp256k1 地址格式）
-    mapping(address => bool) public platformWhitelist;
-    address[] internal _platformWhitelistArray;
-    /// @dev 平台地址在数组中的索引（用于高效删除）
-    mapping(address => uint256) internal _platformWhitelistIndex;
+    /// @dev 平台白名单：平台身份是 ML-DSA-65 公钥，白名单以 keccak256(公钥) 为键
+    ///      （平台签名只作身份认证，身份句柄就是公钥哈希，与 enclave 身份登记同口径）
+    mapping(bytes32 => bool) public platformWhitelist;
+    bytes32[] internal _platformWhitelistArray;
+    /// @dev 平台公钥哈希在数组中的索引（用于高效删除）
+    mapping(bytes32 => uint256) internal _platformWhitelistIndex;
 
     // ============ 授权撤销 ============
 
@@ -136,8 +137,8 @@ contract WalletTrustContract is Ownable {
 
     event CodeRepositoryUpdated(string codeRepository);
     event RuntimeParamsUpdated(string runtimeParams);
-    event PlatformAddressAdded(address indexed addr);
-    event PlatformAddressRemoved(address indexed addr);
+    event PlatformPublicKeyAdded(bytes32 indexed publicKeyHash);
+    event PlatformPublicKeyRemoved(bytes32 indexed publicKeyHash);
     event EnclaveIdentityAdded(bytes32 mrenclave, bytes32 mrsigner, string description);
     event EnclaveIdentityRemoved(bytes32 mrenclave);
     event EnclaveIdentitySubmitted(uint256 indexed id, bytes32 indexed pubKeyHash);
@@ -146,7 +147,7 @@ contract WalletTrustContract is Ownable {
     event AuthorizationRevoked(
         string userId,
         string authorizationId,
-        address grantee,
+        bytes32 grantee,
         bytes32 passkeyPubKeyX,
         bytes32 passkeyPubKeyY
     );
@@ -428,45 +429,48 @@ contract WalletTrustContract is Ownable {
 
     // ============ 平台白名单管理（Owner 权限） ============
 
-    /// @dev 添加平台公钥到白名单
-    function addPlatformAddress(address _addr) external onlyOwner {
-        require(_addr != address(0), "Invalid address");
-        require(!platformWhitelist[_addr], "Already whitelisted");
+    /// @dev 添加平台公钥到白名单：入参是 ML-DSA-65 公钥原文，白名单以其
+    ///      keccak256 哈希为条目（SGX 验签后按同一哈希查白名单）
+    function addPlatformPublicKey(bytes calldata _pqcPublicKey) external onlyOwner {
+        require(_pqcPublicKey.length == PQC_PUBLIC_KEY_LENGTH, "Invalid public key length");
+        bytes32 keyHash = keccak256(_pqcPublicKey);
+        require(!platformWhitelist[keyHash], "Already whitelisted");
 
-        platformWhitelist[_addr] = true;
-        _platformWhitelistIndex[_addr] = _platformWhitelistArray.length;
-        _platformWhitelistArray.push(_addr);
+        platformWhitelist[keyHash] = true;
+        _platformWhitelistIndex[keyHash] = _platformWhitelistArray.length;
+        _platformWhitelistArray.push(keyHash);
 
-        emit PlatformAddressAdded(_addr);
+        emit PlatformPublicKeyAdded(keyHash);
     }
 
-    /// @dev 从白名单移除平台公钥
-    function removePlatformAddress(address _addr) external onlyOwner {
-        require(platformWhitelist[_addr], "Not whitelisted");
+    /// @dev 从白名单移除平台公钥（入参同为公钥原文）
+    function removePlatformPublicKey(bytes calldata _pqcPublicKey) external onlyOwner {
+        bytes32 keyHash = keccak256(_pqcPublicKey);
+        require(platformWhitelist[keyHash], "Not whitelisted");
 
-        platformWhitelist[_addr] = false;
+        platformWhitelist[keyHash] = false;
 
         // 用最后一个元素覆盖被删除位置，然后 pop
-        uint256 index = _platformWhitelistIndex[_addr];
+        uint256 index = _platformWhitelistIndex[keyHash];
         uint256 lastIndex = _platformWhitelistArray.length - 1;
         if (index != lastIndex) {
-            address lastAddr = _platformWhitelistArray[lastIndex];
-            _platformWhitelistArray[index] = lastAddr;
-            _platformWhitelistIndex[lastAddr] = index;
+            bytes32 lastHash = _platformWhitelistArray[lastIndex];
+            _platformWhitelistArray[index] = lastHash;
+            _platformWhitelistIndex[lastHash] = index;
         }
         _platformWhitelistArray.pop();
-        delete _platformWhitelistIndex[_addr];
+        delete _platformWhitelistIndex[keyHash];
 
-        emit PlatformAddressRemoved(_addr);
+        emit PlatformPublicKeyRemoved(keyHash);
     }
 
-    /// @dev 查询平台地址是否在白名单
-    function isPlatformWhitelisted(address _addr) external view returns (bool) {
-        return platformWhitelist[_addr];
+    /// @dev 查询平台公钥哈希是否在白名单
+    function isPlatformWhitelisted(bytes32 _publicKeyHash) external view returns (bool) {
+        return platformWhitelist[_publicKeyHash];
     }
 
-    /// @dev 获取所有平台白名单地址
-    function getPlatformWhitelist() external view returns (address[] memory) {
+    /// @dev 获取所有平台白名单条目（公钥哈希列表）
+    function getPlatformWhitelist() external view returns (bytes32[] memory) {
         return _platformWhitelistArray;
     }
 
@@ -499,7 +503,7 @@ contract WalletTrustContract is Ownable {
      *      与 P256/WebAuthn 生态的 SHA-256 标准一致。
      * @param _userId 用户 ID
      * @param _authorizationId 要撤销的授权 ID
-     * @param _grantee 被授权的平台地址（授权给谁）
+     * @param _grantee 被授权平台的公钥哈希 keccak256(ML-DSA 公钥)（授权给谁）
      * @param _passkeyPubKeyX Passkey P256 公钥 X 坐标
      * @param _passkeyPubKeyY Passkey P256 公钥 Y 坐标
      * @param _signatureR P256 签名 R 值
@@ -508,7 +512,7 @@ contract WalletTrustContract is Ownable {
     function revokeAuthorization(
         string calldata _userId,
         string calldata _authorizationId,
-        address _grantee,
+        bytes32 _grantee,
         bytes32 _passkeyPubKeyX,
         bytes32 _passkeyPubKeyY,
         bytes32 _signatureR,
@@ -517,7 +521,7 @@ contract WalletTrustContract is Ownable {
         // 1. 基本参数校验
         require(bytes(_userId).length > 0, "Empty userId");
         require(bytes(_authorizationId).length > 0, "Empty authorizationId");
-        require(_grantee != address(0), "Empty grantee");
+        require(_grantee != bytes32(0), "Empty grantee");
         require(!_isRevoked[_userId][_authorizationId], "Already revoked");
 
         // 2. 合约内部计算消息哈希（使用 SHA-256，与 P256/WebAuthn 生态一致）
@@ -676,7 +680,7 @@ contract WalletTrustContract is Ownable {
         bytes32 authHash;           // sha256(授权 JSON 全文)，写入时由 Owner 随记录提交
         string operatorUserId;      // 治理方（运营方）userId
         bytes32 operatorPubKeyHash; // 治理 Passkey 公钥哈希（写入时必须为已指定治理 Passkey）
-        address grantee;            // 唯一允许执行本次授权的服务器平台地址
+        bytes32 grantee;            // 唯一允许执行本次授权的平台公钥哈希 keccak256(ML-DSA 公钥)
         uint256 createdAt;          // 写入时间戳
         uint256 expiresAt;          // 链上到期时间（unix 秒）
         bool revoked;               // 是否已被 Owner 撤销（撤销为终态）
@@ -692,7 +696,7 @@ contract WalletTrustContract is Ownable {
         bytes32 authHash,
         string operatorUserId,
         bytes32 operatorPubKeyHash,
-        address grantee,
+        bytes32 grantee,
         uint256 expiresAt
     );
     event EmergencyAuthorizationRevoked(string authorizationId);
@@ -706,7 +710,7 @@ contract WalletTrustContract is Ownable {
      * @param _authHash 授权 JSON 全文的 sha256 哈希
      * @param _operatorUserId 治理方 userId
      * @param _operatorPubKeyHash 治理 Passkey 公钥哈希
-     * @param _grantee 唯一允许执行的平台地址
+     * @param _grantee 唯一允许执行的平台公钥哈希 keccak256(ML-DSA 公钥)
      * @param _expiresAt 到期时间（unix 秒，必须在未来）
      */
     function setEmergencyAuthorization(
@@ -714,14 +718,14 @@ contract WalletTrustContract is Ownable {
         bytes32 _authHash,
         string calldata _operatorUserId,
         bytes32 _operatorPubKeyHash,
-        address _grantee,
+        bytes32 _grantee,
         uint256 _expiresAt
     ) external onlyOwner {
         require(bytes(_authorizationId).length > 0, "Empty authorizationId");
         require(!emergencyAuthorizationExists[_authorizationId], "Authorization id already used");
         require(_authHash != bytes32(0), "Empty authHash");
         require(_governancePasskeys[_operatorUserId][_operatorPubKeyHash], "Passkey not designated as governance");
-        require(_grantee != address(0), "Invalid grantee");
+        require(_grantee != bytes32(0), "Invalid grantee");
         require(_expiresAt > block.timestamp, "Authorization already expired");
 
         bytes32 authHash = _authHash;
@@ -760,7 +764,7 @@ contract WalletTrustContract is Ownable {
         bytes32 authHash,
         string memory operatorUserId,
         bytes32 operatorPubKeyHash,
-        address grantee,
+        bytes32 grantee,
         uint256 createdAt,
         uint256 expiresAt,
         bool revoked,
@@ -768,7 +772,7 @@ contract WalletTrustContract is Ownable {
     ) {
         exists = emergencyAuthorizationExists[_authorizationId];
         if (!exists) {
-            return (bytes32(0), "", bytes32(0), address(0), 0, 0, false, false);
+            return (bytes32(0), "", bytes32(0), bytes32(0), 0, 0, false, false);
         }
         EmergencyAuthorization memory record = _emergencyAuthorizations[_authorizationId];
         return (

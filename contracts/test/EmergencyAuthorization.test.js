@@ -27,6 +27,7 @@ describe("WalletTrustContract - Emergency Authorization", function () {
 
   const OPERATOR_USER_ID = "operator-user-1";
   const PUBKEY_HASH = "0x" + "ab".repeat(32);
+const GRANTEE_HASH = "0x" + "c3".repeat(32); // 平台 ML-DSA 公钥哈希
   const PUBKEY_HASH_2 = "0x" + "cd".repeat(32);
 
   const AUTH_JSON = JSON.stringify({
@@ -73,7 +74,7 @@ describe("WalletTrustContract - Emergency Authorization", function () {
       authHash: sha256Hex(authorizationJson),
       operatorUserId: OPERATOR_USER_ID,
       operatorPubKeyHash: PUBKEY_HASH,
-      grantee: addr1.address,
+      grantee: GRANTEE_HASH,
       expiresAt: await futureTimestamp(),
       ...rest,
     };
@@ -132,13 +133,13 @@ describe("WalletTrustContract - Emergency Authorization", function () {
       const expiresAt = await futureTimestamp();
       await expect(setAuth("emg-2026-0001", { expiresAt }))
         .to.emit(contract, "EmergencyAuthorizationSet")
-        .withArgs("emg-2026-0001", sha256Hex(AUTH_JSON), OPERATOR_USER_ID, PUBKEY_HASH, addr1.address, expiresAt);
+        .withArgs("emg-2026-0001", sha256Hex(AUTH_JSON), OPERATOR_USER_ID, PUBKEY_HASH, GRANTEE_HASH, expiresAt);
 
       const rec = await contract.getEmergencyAuthorization("emg-2026-0001");
       expect(rec.authHash).to.equal(sha256Hex(AUTH_JSON));
       expect(rec.operatorUserId).to.equal(OPERATOR_USER_ID);
       expect(rec.operatorPubKeyHash).to.equal(PUBKEY_HASH);
-      expect(rec.grantee).to.equal(addr1.address);
+      expect(rec.grantee).to.equal(GRANTEE_HASH);
       expect(rec.expiresAt).to.equal(BigInt(expiresAt));
       expect(rec.revoked).to.equal(false);
       expect(rec.exists).to.equal(true);
@@ -168,13 +169,13 @@ describe("WalletTrustContract - Emergency Authorization", function () {
     });
 
     it("Rejects zero grantee", async function () {
-      await expect(setAuth("emg-x", { grantee: ethers.ZeroAddress })).to.be.revertedWith("Invalid grantee");
+      await expect(setAuth("emg-x", { grantee: ethers.ZeroHash })).to.be.revertedWith("Invalid grantee");
     });
 
     it("Non-owner cannot set an authorization", async function () {
       const expiresAt = await futureTimestamp();
       await expect(
-        contract.connect(addr1).setEmergencyAuthorization("emg-x", sha256Hex(AUTH_JSON), OPERATOR_USER_ID, PUBKEY_HASH, addr1.address, expiresAt)
+        contract.connect(addr1).setEmergencyAuthorization("emg-x", sha256Hex(AUTH_JSON), OPERATOR_USER_ID, PUBKEY_HASH, GRANTEE_HASH, expiresAt)
       ).to.be.revertedWithCustomError(contract, "OwnableUnauthorizedAccount");
     });
 

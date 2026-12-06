@@ -38,7 +38,7 @@ export class LedgerHandler {
 
   /** 验平台信封并解析 payload；业务错误转 { success:false, reason } */
   async _handle(request, fn) {
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
     }

@@ -9,7 +9,7 @@
  *
  * 撤销证明与合约 revokeAuthorization 完全同构，平台转发哪份、上链提交
  * 哪份，是同一份签名：
- *   digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 地址 20 字节)
+ *   digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 公钥哈希 32 字节)
  *   由授权归属用户的 Passkey（P256）对 digest 签名，给出 (r, s) 与公钥 X/Y。
  * SGX 校验：X/Y 必须与该 userId + credentialId 绑定的 Passkey 公钥一致，
  * 且签名对 digest 有效。平台签名（外层信封）只证明转发方在平台白名单内，
@@ -25,7 +25,7 @@
  * 的撤销记录与授权原文记录，发起人验声明签名并以合约生效登记比对，
  * 即等于验证 SGX 确实按这份授权原文记住了这条撤销。
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  */
 
@@ -113,12 +113,12 @@ export class AuthRevocationHandler {
    *   authorizationSignature? // 与 authorizationJson 配套的用户 WebAuthn 签名
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>} 落库后的撤销记录 + 授权原文记录（随响应 data 一起进入远程证明）
    */
   async handleRevoke(request) {
     // 1. 验证平台白名单签名（转发方身份）
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
     }
@@ -134,15 +134,15 @@ export class AuthRevocationHandler {
     // 应急撤销路径：payload 携带 emergencyAuthorizationJson 时，治理授权
     // 替代目标用户的撤销签名（用户已无法操作的前提下，撤销签名无从取得）
     if (payload.emergencyAuthorizationJson) {
-      return this._handleEmergencyRevoke(payload, whitelistResult.address);
+      return this._handleEmergencyRevoke(payload, whitelistResult.publicKeyHash);
     }
 
     const { userId, authorizationId, credentialId } = payload;
     if (!userId) throw new Error('userId is required');
     if (!authorizationId) throw new Error('authorizationId is required');
     if (!credentialId) throw new Error('credentialId is required');
-    if (!payload.grantee || !/^0x[0-9a-fA-F]{40}$/.test(payload.grantee)) {
-      throw new Error('grantee is required and must be an Ethereum address');
+    if (!payload.grantee || !/^0x[0-9a-fA-F]{64}$/.test(payload.grantee)) {
+      throw new Error('grantee is required and must be a platform public key hash (bytes32 hex)');
     }
     const grantee = payload.grantee;
 
@@ -151,7 +151,7 @@ export class AuthRevocationHandler {
     const signatureR = normalizeBytes32Hex(payload.signatureR, 'signatureR');
     const signatureS = normalizeBytes32Hex(payload.signatureS, 'signatureS');
 
-    console.log(`[AuthRevocation] handleRevoke: userId=${userId}, authorizationId=${authorizationId}, grantee=${grantee}, forwardedBy=${whitelistResult.address}`);
+    console.log(`[AuthRevocation] handleRevoke: userId=${userId}, authorizationId=${authorizationId}, grantee=${grantee}, forwardedBy=${whitelistResult.publicKeyHash}`);
 
     // 3. 校验 X/Y 与绑定的 Passkey 公钥一致（防止拿别人的公钥配签名蒙混）
     const passkey = await this._passkey.getPasskey(userId, credentialId);
@@ -225,24 +225,24 @@ export class AuthRevocationHandler {
    *
    * @private
    */
-  async _handleEmergencyRevoke(payload, platformAddress) {
+  async _handleEmergencyRevoke(payload, platformPublicKeyHash) {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
     const { userId, authorizationId } = payload;
     if (!userId) throw new Error('userId is required');
     if (!authorizationId) throw new Error('authorizationId is required');
-    if (!payload.grantee || !/^0x[0-9a-fA-F]{40}$/.test(payload.grantee)) {
-      throw new Error('grantee is required and must be an Ethereum address');
+    if (!payload.grantee || !/^0x[0-9a-fA-F]{64}$/.test(payload.grantee)) {
+      throw new Error('grantee is required and must be a platform public key hash (bytes32 hex)');
     }
     const grantee = payload.grantee;
 
-    console.log(`[AuthRevocation] handleRevoke (emergency): userId=${userId}, authorizationId=${authorizationId}, grantee=${grantee}, forwardedBy=${platformAddress}`);
+    console.log(`[AuthRevocation] handleRevoke (emergency): userId=${userId}, authorizationId=${authorizationId}, grantee=${grantee}, forwardedBy=${platformPublicKeyHash}`);
 
     const emgResult = await this._emergency.verify({
       authorizationJson: payload.emergencyAuthorizationJson,
       signature: payload.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation: 'auth_revoke',
       userId,
       actualParams: { authorizationId, grantee },
@@ -268,7 +268,7 @@ export class AuthRevocationHandler {
 
     const usedCount = await this._emergency.recordUse(emgResult.auth, userId, 'auth_revoke');
     const executionLog = await this._emergency.recordExecution(emgResult, {
-      platformAddress,
+      platformPublicKeyHash,
       userId,
       operation: 'auth_revoke',
       executionIndex: usedCount,

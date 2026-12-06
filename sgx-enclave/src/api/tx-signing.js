@@ -5,7 +5,7 @@
  * 重要：全成功或全失败，不允许半成功状态。
  * 签名成功后若状态更新失败（重试耗尽），丢弃签名结果，返回纯失败，客户端可重试整个请求。
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * 支持两种模式：
@@ -79,7 +79,7 @@ export class TxSigningHandler {
    * 服务端对同一字符串计算哈希验证签名。
    * 这样才能保证客户端和服务端对同一字符串计算哈希，WebAuthn 验证才能通过。
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, signedTransaction?: string, txHash?: string, step?: number, reason?: string }>}
    */
   /**
@@ -108,7 +108,7 @@ export class TxSigningHandler {
 
   async handleSigningRequest(request) {
     // 0. 验证平台白名单签名 + 解析 payload
-    const whitelistResult = this._authEngine._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._authEngine._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
     }
@@ -130,7 +130,7 @@ export class TxSigningHandler {
       if (!request.transaction) throw new Error('transaction is required');
       if (!request.userId) throw new Error('userId is required for emergency signing');
       if (!request.guid) throw new Error('guid is required for replay protection');
-      return this._handleEmergencyMode(request, whitelistResult.address);
+      return this._handleEmergencyMode(request, whitelistResult.publicKeyHash);
     }
 
     if (!request.authorizationJson) {
@@ -181,17 +181,17 @@ export class TxSigningHandler {
 
     if (isRawMode) {
       // ===== 模式二/三：rawTxHex 模式 =====
-      return this._handleRawMode(enrichedRequest, whitelistResult.address);
+      return this._handleRawMode(enrichedRequest, whitelistResult.publicKeyHash);
     } else {
       // ===== 模式一：结构化 txParams 模式 =====
-      return this._handleTxParamsMode(enrichedRequest, whitelistResult.address);
+      return this._handleTxParamsMode(enrichedRequest, whitelistResult.publicKeyHash);
     }
   }
 
   /**
    * 模式一：结构化 txParams 模式（平台提供所有字段，可信）
    */
-  async _handleTxParamsMode(request, platformAddress) {
+  async _handleTxParamsMode(request, platformPublicKeyHash) {
     const { authorization: auth, transaction: tx, guid } = request;
 
     if (!tx.chainId) throw new Error('transaction.chainId is required');
@@ -351,7 +351,7 @@ export class TxSigningHandler {
    * 原子性保证：签名（纯内存操作）完成后，所有 DB 写操作（nonce 记录、状态创建、
    * 授权记录保存、incrementUsage）在同一事务中完成，确保全成功或全失败。
    */
-  async _handleRawMode(request, platformAddress) {
+  async _handleRawMode(request, platformPublicKeyHash) {
     const { authorization: auth, transaction: tx, guid } = request;
     const { rawTxHex, walletAddress } = tx;
 
@@ -403,6 +403,7 @@ export class TxSigningHandler {
       authorizationJson: request.authorizationJson,
       transaction: derivedTx,
       platformSignature: request.platformSignature,
+      platformPublicKey: request.platformPublicKey,
       payload: request.payload,
       guid,
     };
@@ -569,7 +570,7 @@ export class TxSigningHandler {
    * 不调用）；nonce/累计状态仍以应急 authorizationId 为键在本节点维护，
    * 应急使用计数与上述写操作在同一事务内递增，任一步失败整体回滚。
    */
-  async _handleEmergencyMode(request, platformAddress) {
+  async _handleEmergencyMode(request, platformPublicKeyHash) {
     const { transaction: tx, guid } = request;
     const userId = request.userId;
     const isRawMode = !!tx.rawTxHex;
@@ -654,7 +655,7 @@ export class TxSigningHandler {
     const emgCtx = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,
       signature: request.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation: 'tx_sign',
       userId,
       tx: scopeTx,
@@ -711,7 +712,7 @@ export class TxSigningHandler {
           authHash: emgCtx.authHash,
           operatorUserId: auth.operatorUserId,
           operatorPubKeyHash: emgCtx.operatorPubKeyHash,
-          platformAddress,
+          platformPublicKeyHash,
           targetUserId: userId,
           operation: 'tx_sign',
           executionIndex: usedRows[0].used_count,

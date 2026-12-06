@@ -1,7 +1,7 @@
 #!/bin/bash
 # 启动 sgx-enclave 容器
 # 如果容器已在运行则跳过
-# 用法: start-enclave.sh <PLATFORM_ADDRESS>
+# 用法: start-enclave.sh <PLATFORM_PUBLIC_KEY>
 #
 # SGX_MODE 环境变量控制运行模式:
 #   "sgx"           → 真实 SGX 硬件模式 (gramine-sgx, RA-TLS, 需要 SGX 设备)
@@ -26,10 +26,10 @@ if [ -z "$SGX_MODE" ]; then
     echo "[start-enclave] SGX_MODE 未设置, 自动检测: $SGX_MODE"
 fi
 
-PLATFORM_ADDRESS="$1"
-if [ -z "$PLATFORM_ADDRESS" ]; then
-    echo "[start-enclave] 错误: 必须提供 PLATFORM_ADDRESS 参数"
-    echo "用法: $0 <PLATFORM_ADDRESS>"
+PLATFORM_PUBLIC_KEY="$1"
+if [ -z "$PLATFORM_PUBLIC_KEY" ]; then
+    echo "[start-enclave] 错误: 必须提供 PLATFORM_PUBLIC_KEY 参数"
+    echo "用法: $0 <PLATFORM_PUBLIC_KEY>"
     exit 1
 fi
 
@@ -66,7 +66,7 @@ WRAPPER_EOF
 chmod +x "$WRAPPER_PATH"
 
 # Step 1: docker create (mode-dependent flags)
-echo "[start-enclave] 创建并启动 $ENCLAVE_CONTAINER (SGX_MODE=$SGX_MODE, PLATFORM_ADDRESS=$PLATFORM_ADDRESS) ..."
+echo "[start-enclave] 创建并启动 $ENCLAVE_CONTAINER (SGX_MODE=$SGX_MODE, PLATFORM_PUBLIC_KEY=$PLATFORM_PUBLIC_KEY) ..."
 
 # 通用 env 透传 — 受 sgx-enclave/node.manifest.template 中
 # loader.env.X.passthrough = true 的白名单过滤后才会到达 enclave 内的 Node.js 进程。

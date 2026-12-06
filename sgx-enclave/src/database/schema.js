@@ -278,7 +278,7 @@ CREATE TABLE IF NOT EXISTS emergency_execution_logs (
     auth_hash TEXT NOT NULL,
     operator_user_id TEXT NOT NULL,
     operator_pub_key_hash TEXT NOT NULL,
-    platform_address TEXT NOT NULL,
+    platform_public_key_hash TEXT NOT NULL,
     target_user_id TEXT NOT NULL,
     operation TEXT NOT NULL,
     execution_index INTEGER NOT NULL,
@@ -499,6 +499,11 @@ export function initializeSchema(db) {
     if (walletCols.length > 0 && !walletCols.includes('pqc_public_key')) {
         db.exec('ALTER TABLE wallets ADD COLUMN pqc_public_key TEXT');
         db.exec('ALTER TABLE wallets ADD COLUMN pqc_private_key TEXT');
+    }
+    // 存量库改列名：应急执行日志的平台身份由地址改为公钥哈希
+    const emgLogCols = db.pragma('table_info(emergency_execution_logs)').map((c) => c.name);
+    if (emgLogCols.length > 0 && emgLogCols.includes('platform_address') && !emgLogCols.includes('platform_public_key_hash')) {
+        db.exec('ALTER TABLE emergency_execution_logs RENAME COLUMN platform_address TO platform_public_key_hash');
     }
 
     for (const { name, sql, indexes } of ALL_TABLE_SQLS) {

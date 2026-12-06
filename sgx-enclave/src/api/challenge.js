@@ -21,7 +21,7 @@
  *   4. 客户端用 Passkey 对 intentHash 签名（WebAuthn challenge = intentHash）
  *   5. 业务请求中携带：webauthnSignature、userIntentJson、rawChallenge 及其他业务参数
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * purpose=register 的 payload 结构：
@@ -101,12 +101,12 @@ export class ChallengeHandler {
    * 注意：authorize（授权JSON签名）不在此接口支持范围内。
    * 授权JSON的WebAuthn challenge由客户端自行计算：SHA256(authJson)，不依赖服务端挑战值。
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ challenge: string, userId: string, expiresAt?: string }>}
    */
   async handleChallenge(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[Challenge] handleChallenge: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);

@@ -45,8 +45,8 @@ const OPERATOR_PUBKEY_HASH = PasskeyManager.computePubKeyHash(OPERATOR_COSE);
 
 const ALICE = 'user-alice';
 const BOB = 'user-bob';
-const PLATFORM = '0x1111111111111111111111111111111111111111';
-const OTHER_PLATFORM = '0x2222222222222222222222222222222222222222';
+const PLATFORM = '0x' + '11'.repeat(32); // 平台 ML-DSA 公钥哈希
+const OTHER_PLATFORM = '0x' + '22'.repeat(32);
 const NEW_KEY_HASH = '0x' + 'ef'.repeat(32);
 const TARGET_ADDR = '0x3333333333333333333333333333333333333333';
 
@@ -201,7 +201,7 @@ function verifyArgs(authJson, overrides = {}) {
   return {
     authorizationJson: authJson,
     signature: GOOD_SIG,
-    platformAddress: PLATFORM,
+    platformPublicKeyHash: PLATFORM,
     operation: 'wallet_create',
     userId: ALICE,
     actualParams: { chains: [1] },
@@ -372,7 +372,7 @@ test('verify: grantee 与请求平台不符拒绝', async () => {
   const auth = buildAuth();
   const json = JSON.stringify(auth);
   registerOnContract(w.mockContract, auth, json);
-  const r = await w.authorizer.verify(verifyArgs(json, { platformAddress: OTHER_PLATFORM }));
+  const r = await w.authorizer.verify(verifyArgs(json, { platformPublicKeyHash: OTHER_PLATFORM }));
   assert.equal(r.approved, false);
   assert.match(r.reason, /grantee does not match/);
 });
@@ -486,7 +486,7 @@ test('verify: 次数耗尽拒绝（maxUses 缺省 1）', async () => {
 
 function makeWhitelistStub() {
   return {
-    verifyRequest: () => ({ valid: true, address: PLATFORM, reason: 'OK' }),
+    verifyRequest: () => ({ valid: true, publicKeyHash: PLATFORM, reason: 'OK' }),
   };
 }
 
@@ -650,7 +650,7 @@ test('execution-log: 应急操作返回当前日志条目，字段可对着授�
   assert.equal(Buffer.from(computeAuthorizationHash(json), 'base64url').toString('hex'), log.authHash.slice(2));
   assert.equal(log.operatorUserId, OPERATOR);
   assert.equal(log.operatorPubKeyHash, OPERATOR_PUBKEY_HASH);
-  assert.equal(log.platformAddress, PLATFORM);
+  assert.equal(log.platformPublicKeyHash, PLATFORM);
   assert.equal(log.targetUserId, ALICE);
   assert.equal(log.operation, 'wallet_create');
   assert.equal(log.executionIndex, 1);
@@ -738,7 +738,7 @@ test('execution-log: SQL 注入字符串只当普通过滤值，查不到也不�
   assert.equal(r1.count, 0);
   const r2 = await handler.handleQuery({ userId: "x'; DROP TABLE emergency_execution_logs; --" });
   assert.equal(r2.count, 0);
-  const r3 = await handler.handleQuery({ platformAddress: "0x' UNION SELECT * FROM passkeys --" });
+  const r3 = await handler.handleQuery({ platformPublicKeyHash: "0x' UNION SELECT * FROM passkeys --" });
   assert.equal(r3.count, 0);
 
   // 表完好，原有日志仍可查

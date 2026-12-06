@@ -24,7 +24,7 @@
  * 导出后自动删除对应钱包数据（两步确认机制防止误操作）
  * 导出会话有 TTL，TTL 到期后自动删除会话及对应钱包
  *
- * HTTP body 仅包含 { payload, platformSignature }，
+ * HTTP body 仅包含 { payload, platformSignature, platformPublicKey }，
  * 所有业务参数从验证后的 payload 解析获取。
  *
  * payload 中需要携带：
@@ -92,12 +92,12 @@ export class ExportFlowHandler {
    * - 传 rsaPublicKey：RSA 模式，返回 encryptedAESKey + encryptedData
    * - 三种公钥至少传一种，优先 rsaPublicKey
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>} 响应含 keyType 字段标明密钥交换类型
    */
   async handleInit(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[ExportFlow] handleInit: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -139,7 +139,7 @@ export class ExportFlowHandler {
 
     // 应急授权路径：治理授权替代目标用户的 Passkey 意图签名
     if (request.emergencyAuthorizationJson) {
-      await this._verifyEmergencyExportInit(request, whitelistResult.address);
+      await this._verifyEmergencyExportInit(request, whitelistResult.publicKeyHash);
       return this._initiateAndRespond(request);
     }
 
@@ -320,7 +320,7 @@ export class ExportFlowHandler {
    * policy 中声明 recipientKeyHash 时必须与之一致（防平台换接收方）
    * @private
    */
-  async _verifyEmergencyExportInit(request, platformAddress) {
+  async _verifyEmergencyExportInit(request, platformPublicKeyHash) {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
@@ -329,7 +329,7 @@ export class ExportFlowHandler {
     const result = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,
       signature: request.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation: 'key_export',
       userId: request.userId,
       actualParams: { exportInfo: request.exportInfo, recipientKeyHash },
@@ -357,12 +357,12 @@ export class ExportFlowHandler {
    *   sessionId
    * }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<{ success: boolean, walletIds: string[], deletedCount: number, deleted: boolean }>}
    */
   async handleComplete(request) {
     // 1. 验证平台白名单签名
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[ExportFlow] handleComplete: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -399,7 +399,7 @@ export class ExportFlowHandler {
       const result = await this._emergency.verify({
         authorizationJson: request.emergencyAuthorizationJson,
         signature: request.emergencySignature,
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         operation: 'key_export',
         userId: request.userId,
         actualParams: { exportInfo: session.exportInfo },
@@ -412,7 +412,7 @@ export class ExportFlowHandler {
       // 执行日志 detail 只记导出清单（walletId + 地址，均为公开信息），
       // 绝不含加密载荷或任何密钥材料
       const executionLog = await this._emergency.recordExecution(result, {
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         userId: request.userId,
         operation: 'key_export',
         executionIndex: usedCount,

@@ -2,7 +2,8 @@
  * 初始化已部署的合约：设置 runtimeParams、平台白名单
  *
  * 环境变量：
- *   CONTRACT_ADDRESS  — 已部署的合约地址
+ *   CONTRACT_ADDRESS   — 已部署的合约地址
+ *   PLATFORM_PUBLIC_KEY — 平台 ML-DSA-65 公钥（hex）；设置时加入平台白名单
  *
  * 用法：
  *   CONTRACT_ADDRESS=0x... npx hardhat run scripts/init-contract.js --network localhost
@@ -41,10 +42,15 @@ async function main() {
   await tx1.wait();
   console.log("runtimeParams set");
 
-  // 2. 将 Owner 地址加入平台白名单
-  const tx2 = await contract.addPlatformAddress(owner.address);
-  await tx2.wait();
-  console.log("Platform address added:", owner.address);
+  // 2. 将平台公钥加入白名单（平台身份是 ML-DSA-65 公钥，白名单条目是其 keccak256 哈希）
+  const platformPublicKey = process.env.PLATFORM_PUBLIC_KEY;
+  if (platformPublicKey) {
+    const tx2 = await contract.addPlatformPublicKey(platformPublicKey);
+    await tx2.wait();
+    console.log("Platform public key added, hash:", ethers.keccak256(ethers.getBytes(platformPublicKey)));
+  } else {
+    console.log("PLATFORM_PUBLIC_KEY not set, skipping platform whitelist");
+  }
 
   // 3. 添加示例 Enclave Identity（实际部署时替换为真实值）
   const enclaveV1Mrenclave = ethers.encodeBytes32String("enclave-v1.0");

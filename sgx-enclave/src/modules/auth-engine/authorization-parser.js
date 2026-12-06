@@ -88,13 +88,13 @@ export function parseAuthorization(auth) {
     }
   }
 
-  // 检查 grantee 是非空数组，每个元素是地址字符串或 "*"
+  // 检查 grantee 是非空数组，每个元素是平台公钥哈希字符串或 "*"
   if (!Array.isArray(auth.grantee) || auth.grantee.length === 0) {
     return { valid: false, reason: 'grantee must be a non-empty array' };
   }
   for (const g of auth.grantee) {
     if (typeof g !== 'string' || g.trim() === '') {
-      return { valid: false, reason: 'Each grantee must be a non-empty string (address or "*")' };
+      return { valid: false, reason: 'Each grantee must be a non-empty string (public key hash or "*")' };
     }
   }
 

@@ -42,8 +42,12 @@ function signP256Message(privateKeyDer, messageBytes) {
   return { r, s: sNormalized };
 }
 
+// 撤销与应急授权里的 grantee 是平台 ML-DSA 公钥哈希（bytes32）
+const GRANTEE_HASH_1 = "0x" + "a1".repeat(32);
+const GRANTEE_HASH_2 = "0x" + "b2".repeat(32);
+
 function packRevocationMessage(userId, authorizationId, grantee) {
-  const packed = ethers.solidityPacked(["string", "string", "address"], [userId, authorizationId, grantee]);
+  const packed = ethers.solidityPacked(["string", "string", "bytes32"], [userId, authorizationId, grantee]);
   return Buffer.from(ethers.getBytes(packed));
 }
 
@@ -131,71 +135,78 @@ describe("WalletTrustContract", function () {
   });
 
   describe("Platform Whitelist", function () {
-    it("Owner can add platform address", async function () {
-      const tx = await contract.addPlatformAddress(addr1.address);
-      await expect(tx).to.emit(contract, "PlatformAddressAdded").withArgs(addr1.address);
-      expect(await contract.isPlatformWhitelisted(addr1.address)).to.be.true;
+    // 平台身份是 ML-DSA-65 公钥（1952 字节），白名单条目是 keccak256(公钥)
+    const pubKey1 = ethers.hexlify(new Uint8Array(1952).fill(0x11));
+    const pubKey2 = ethers.hexlify(new Uint8Array(1952).fill(0x22));
+    const pubKey3 = ethers.hexlify(new Uint8Array(1952).fill(0x33));
+    const hash1 = ethers.keccak256(pubKey1);
+    const hash2 = ethers.keccak256(pubKey2);
+    const hash3 = ethers.keccak256(pubKey3);
+
+    it("Owner can add platform public key", async function () {
+      const tx = await contract.addPlatformPublicKey(pubKey1);
+      await expect(tx).to.emit(contract, "PlatformPublicKeyAdded").withArgs(hash1);
+      expect(await contract.isPlatformWhitelisted(hash1)).to.be.true;
     });
 
-    it("Cannot add zero address", async function () {
+    it("Cannot add public key with invalid length", async function () {
       await expect(
-        contract.addPlatformAddress(ethers.ZeroAddress)
-      ).to.be.revertedWith("Invalid address");
+        contract.addPlatformPublicKey("0x1234")
+      ).to.be.revertedWith("Invalid public key length");
     });
 
-    it("Cannot add duplicate address", async function () {
-      await contract.addPlatformAddress(addr1.address);
+    it("Cannot add duplicate public key", async function () {
+      await contract.addPlatformPublicKey(pubKey1);
       await expect(
-        contract.addPlatformAddress(addr1.address)
+        contract.addPlatformPublicKey(pubKey1)
       ).to.be.revertedWith("Already whitelisted");
     });
 
-    it("Owner can remove platform address", async function () {
-      await contract.addPlatformAddress(addr1.address);
-      const tx = await contract.removePlatformAddress(addr1.address);
-      await expect(tx).to.emit(contract, "PlatformAddressRemoved").withArgs(addr1.address);
-      expect(await contract.isPlatformWhitelisted(addr1.address)).to.be.false;
+    it("Owner can remove platform public key", async function () {
+      await contract.addPlatformPublicKey(pubKey1);
+      const tx = await contract.removePlatformPublicKey(pubKey1);
+      await expect(tx).to.emit(contract, "PlatformPublicKeyRemoved").withArgs(hash1);
+      expect(await contract.isPlatformWhitelisted(hash1)).to.be.false;
     });
 
-    it("Cannot remove non-existent address", async function () {
+    it("Cannot remove non-existent public key", async function () {
       await expect(
-        contract.removePlatformAddress(addr1.address)
+        contract.removePlatformPublicKey(pubKey1)
       ).to.be.revertedWith("Not whitelisted");
     });
 
-    it("Non-owner cannot add platform address", async function () {
+    it("Non-owner cannot add platform public key", async function () {
       await expect(
-        contract.connect(addr1).addPlatformAddress(addr2.address)
+        contract.connect(addr1).addPlatformPublicKey(pubKey2)
       ).to.be.revertedWithCustomError(contract, "OwnableUnauthorizedAccount");
     });
 
-    it("Non-owner cannot remove platform address", async function () {
-      await contract.addPlatformAddress(addr1.address);
+    it("Non-owner cannot remove platform public key", async function () {
+      await contract.addPlatformPublicKey(pubKey1);
       await expect(
-        contract.connect(addr1).removePlatformAddress(addr1.address)
+        contract.connect(addr1).removePlatformPublicKey(pubKey1)
       ).to.be.revertedWithCustomError(contract, "OwnableUnauthorizedAccount");
     });
 
-    it("Can get all whitelisted addresses", async function () {
-      await contract.addPlatformAddress(addr1.address);
-      await contract.addPlatformAddress(addr2.address);
+    it("Can get all whitelisted public key hashes", async function () {
+      await contract.addPlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKey(pubKey2);
       const whitelist = await contract.getPlatformWhitelist();
       expect(whitelist.length).to.equal(2);
-      expect(whitelist).to.include(addr1.address);
-      expect(whitelist).to.include(addr2.address);
+      expect(whitelist).to.include(hash1);
+      expect(whitelist).to.include(hash2);
     });
 
     it("Array updates correctly after middle element removal", async function () {
-      const signers = await ethers.getSigners();
-      await contract.addPlatformAddress(signers[1].address);
-      await contract.addPlatformAddress(signers[2].address);
-      await contract.addPlatformAddress(signers[3].address);
-      await contract.removePlatformAddress(signers[1].address);
+      await contract.addPlatformPublicKey(pubKey1);
+      await contract.addPlatformPublicKey(pubKey2);
+      await contract.addPlatformPublicKey(pubKey3);
+      await contract.removePlatformPublicKey(pubKey1);
       const whitelist = await contract.getPlatformWhitelist();
       expect(whitelist.length).to.equal(2);
-      expect(await contract.isPlatformWhitelisted(signers[1].address)).to.be.false;
-      expect(await contract.isPlatformWhitelisted(signers[2].address)).to.be.true;
-      expect(await contract.isPlatformWhitelisted(signers[3].address)).to.be.true;
+      expect(await contract.isPlatformWhitelisted(hash1)).to.be.false;
+      expect(await contract.isPlatformWhitelisted(hash2)).to.be.true;
+      expect(await contract.isPlatformWhitelisted(hash3)).to.be.true;
     });
   });
 
@@ -230,7 +241,7 @@ describe("WalletTrustContract", function () {
     it("Valid P256 signature can revoke authorization", async function () {
       const userId = "user-001";
       const authorizationId = "auth-001";
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage(userId, authorizationId, grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
@@ -248,7 +259,7 @@ describe("WalletTrustContract", function () {
     it("Cannot revoke same authorization twice", async function () {
       const userId = "user-002";
       const authorizationId = "auth-002";
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage(userId, authorizationId, grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
@@ -267,7 +278,7 @@ describe("WalletTrustContract", function () {
     it("Rejects signature with wrong key pair", async function () {
       const userId = "user-004";
       const authorizationId = "auth-004";
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage(userId, authorizationId, grantee);
       const wrongKeyPair = generateP256KeyPair();
@@ -284,7 +295,7 @@ describe("WalletTrustContract", function () {
     it("Rejects signature with wrong message content", async function () {
       const userId = "user-005";
       const authorizationId = "auth-005";
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const wrongMsgBytes = packRevocationMessage("wrong-user", "wrong-auth", grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, wrongMsgBytes);
@@ -297,7 +308,7 @@ describe("WalletTrustContract", function () {
     });
 
     it("Rejects empty userId", async function () {
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage("", "auth-006", grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
@@ -310,7 +321,7 @@ describe("WalletTrustContract", function () {
     });
 
     it("Rejects empty authorizationId", async function () {
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage("user-007", "", grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
@@ -322,13 +333,13 @@ describe("WalletTrustContract", function () {
       ).to.be.revertedWith("Empty authorizationId");
     });
 
-    it("Rejects zero address grantee", async function () {
+    it("Rejects zero grantee", async function () {
       const keyPair = generateP256KeyPair();
-      const msgBytes = packRevocationMessage("user-011", "auth-011", ethers.ZeroAddress);
+      const msgBytes = packRevocationMessage("user-011", "auth-011", ethers.ZeroHash);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
       await expect(
         contract.revokeAuthorization(
-          "user-011", "auth-011", ethers.ZeroAddress,
+          "user-011", "auth-011", ethers.ZeroHash,
           keyPair.pubKeyX, keyPair.pubKeyY, r, s
         )
       ).to.be.revertedWith("Empty grantee");
@@ -338,12 +349,12 @@ describe("WalletTrustContract", function () {
       const userId = "user-012";
       const authorizationId = "auth-012";
       const keyPair = generateP256KeyPair();
-      // Sign for addr1 but try to revoke for addr2
-      const msgBytes = packRevocationMessage(userId, authorizationId, addr1.address);
+      // Sign for one grantee but try to revoke for another
+      const msgBytes = packRevocationMessage(userId, authorizationId, GRANTEE_HASH_1);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);
       await expect(
         contract.revokeAuthorization(
-          userId, authorizationId, addr2.address,
+          userId, authorizationId, GRANTEE_HASH_2,
           keyPair.pubKeyX, keyPair.pubKeyY, r, s
         )
       ).to.be.revertedWith("Invalid P256 signature");
@@ -351,7 +362,7 @@ describe("WalletTrustContract", function () {
 
     it("Can retrieve all revocation records for a user", async function () {
       const userId = "user-008";
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair = generateP256KeyPair();
       for (const authId of ["auth-A", "auth-B"]) {
         const msgBytes = packRevocationMessage(userId, authId, grantee);
@@ -378,7 +389,7 @@ describe("WalletTrustContract", function () {
     });
 
     it("Different users have independent revocation records", async function () {
-      const grantee = addr1.address;
+      const grantee = GRANTEE_HASH_1;
       const keyPair1 = generateP256KeyPair();
       const msgBytes1 = packRevocationMessage("user-A", "auth-001", grantee);
       const sig1 = signP256Message(keyPair1.privateKeyDer, msgBytes1);
@@ -396,7 +407,7 @@ describe("WalletTrustContract", function () {
     it("Any account can invoke revocation (not owner-restricted)", async function () {
       const userId = "user-010";
       const authorizationId = "auth-010";
-      const grantee = addr2.address;
+      const grantee = GRANTEE_HASH_2;
       const keyPair = generateP256KeyPair();
       const msgBytes = packRevocationMessage(userId, authorizationId, grantee);
       const { r, s } = signP256Message(keyPair.privateKeyDer, msgBytes);

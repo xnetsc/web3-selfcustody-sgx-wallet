@@ -4,7 +4,7 @@
  * 应急授权与普通用户授权的区别（结构性）：
  *  - 签发者是运营方治理 Passkey（普通账户的 Passkey，身份由合约指定），
  *    不是钱包归属用户；授权对象永远是“别人的钱包”。
- *  - grantee 只能是单个确定的平台地址，禁止数组与 "*" 通配。
+ *  - grantee 只能是单个确定的平台公钥哈希，禁止数组与 "*" 通配。
  *  - 一份授权覆盖一个或多个钱包（wallets[]），每个钱包条目携带自己独立的
  *    policy，不存在顶层共享 policy；同一 userId 在一份授权内只能出现一次。
  *  - policy 按操作列项（operations），每项的操作特有约束就是该项里的参数
@@ -28,7 +28,6 @@ export const EMERGENCY_OPERATIONS = [
   'evidence_query',    // 授权记录证据查询
 ];
 
-const ETH_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 
 /**
@@ -63,9 +62,9 @@ export function parseEmergencyAuthorization(auth) {
     }
   }
 
-  // grantee：单个平台地址字符串，禁止数组、禁止 "*" 通配
-  if (typeof auth.grantee !== 'string' || !ETH_ADDRESS_RE.test(auth.grantee)) {
-    return { valid: false, reason: 'grantee must be a single Ethereum address string (no wildcard, no array)' };
+  // grantee：单个平台公钥哈希（bytes32 hex），禁止数组、禁止 "*" 通配
+  if (typeof auth.grantee !== 'string' || !BYTES32_RE.test(auth.grantee)) {
+    return { valid: false, reason: 'grantee must be a single platform public key hash (bytes32 hex, no wildcard, no array)' };
   }
 
   // timePolicy.deadline 必填且须为合法时间

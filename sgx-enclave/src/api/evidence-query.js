@@ -6,10 +6,10 @@
  *   1. 按 (userId, authorizationId) 查询单条授权原文记录
  *   2. 按 userId 列出所有授权记录摘要
  *
- * 统一鉴权：所有请求均通过平台转发，HTTP body 为 { payload, platformSignature }
+ * 统一鉴权：所有请求均通过平台转发，HTTP body 为 { payload, platformSignature, platformPublicKey }
  *
  * payload 解析后区分发起方：
- *   - 平台发起：payload 不含 credentialId/webauthnSignature（单条查询时验证平台地址在 grantee 列表中）
+ *   - 平台发起：payload 不含 credentialId/webauthnSignature（单条查询时验证平台公钥哈希在 grantee 列表中）
  *   - 用户发起（平台转发）：payload 含 credentialId + webauthnSignature + rawChallenge + userIntentJson，
  *     额外验证 WebAuthn 签名（intentHash = SHA256(rawChallenge + userIntentJson)）
  */
@@ -43,12 +43,12 @@ export class EvidenceQueryHandler {
    *   A. 平台发起：{ userId, authorizationId }
    *   B. 用户发起（平台转发）：{ userId, authorizationId, credentialId, webauthnSignature }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>}
    */
   async handleGetRecord(request) {
     // 统一平台签名验证
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[EvidenceQuery] handleGetRecord: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -67,13 +67,13 @@ export class EvidenceQueryHandler {
 
     // 应急查询路径：治理授权替代平台 grantee 检查与用户签名
     if (request.emergencyAuthorizationJson) {
-      const emgCtx = await this._verifyEmergency(request, whitelistResult.address, 'evidence_query', {
+      const emgCtx = await this._verifyEmergency(request, whitelistResult.publicKeyHash, 'evidence_query', {
         authorizationId: request.authorizationId,
       });
       const record = await this._getRecordOrThrow(request.userId, request.authorizationId);
       const usedCount = await this._emergency.recordUse(emgCtx.auth, request.userId, 'evidence_query');
       const executionLog = await this._emergency.recordExecution(emgCtx, {
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         userId: request.userId,
         operation: 'evidence_query',
         executionIndex: usedCount,
@@ -90,13 +90,13 @@ export class EvidenceQueryHandler {
       // 用户发起（平台转发）：验证 WebAuthn 签名
       await this._verifyUserAuth(request, 'handleGetRecord');
     } else {
-      // 平台发起：验证平台地址在 grantee 列表中
+      // 平台发起：验证平台公钥哈希在 grantee 列表中
       const record = await this._getRecordOrThrow(request.userId, request.authorizationId);
       const granteeList = Array.isArray(record.grantee) ? record.grantee : [record.grantee];
-      const recoveredAddress = whitelistResult.address;
+      const requesterKeyHash = whitelistResult.publicKeyHash;
       const normalizedGrantee = granteeList.map(g => g.toLowerCase());
-      if (!normalizedGrantee.includes(recoveredAddress.toLowerCase())) {
-        console.log(`[EvidenceQuery] handleGetRecord: REJECTED - platform ${recoveredAddress} not in grantee list`);
+      if (!normalizedGrantee.includes(requesterKeyHash.toLowerCase())) {
+        console.log(`[EvidenceQuery] handleGetRecord: REJECTED - platform ${requesterKeyHash} not in grantee list`);
         throw new Error('Platform verification failed: requester not in grantee list');
       }
       console.log(`[EvidenceQuery] handleGetRecord: success (platform)`);
@@ -115,12 +115,12 @@ export class EvidenceQueryHandler {
    *   A. 平台发起：{ userId }
    *   B. 用户发起（平台转发）：{ userId, credentialId, webauthnSignature }
    *
-   * @param {Object} request - HTTP body: { payload, platformSignature }
+   * @param {Object} request - HTTP body: { payload, platformSignature, platformPublicKey }
    * @returns {Promise<Object>}
    */
   async handleListRecords(request) {
     // 统一平台签名验证
-    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature);
+    const whitelistResult = this._whitelist.verifyRequest(request.payload, request.platformSignature, request.platformPublicKey);
     if (!whitelistResult.valid) {
       console.log(`[EvidenceQuery] handleListRecords: REJECTED - ${whitelistResult.reason}`);
       throw new Error(`Platform verification failed: ${whitelistResult.reason}`);
@@ -137,7 +137,7 @@ export class EvidenceQueryHandler {
     let emergencyCtx = null;
     if (request.emergencyAuthorizationJson) {
       if (!request.userId) throw new Error('userId is required');
-      emergencyCtx = await this._verifyEmergency(request, whitelistResult.address, 'evidence_query', {});
+      emergencyCtx = await this._verifyEmergency(request, whitelistResult.publicKeyHash, 'evidence_query', {});
     }
 
     const isUserInitiated = !!(request.credentialId && request.webauthnSignature);
@@ -155,7 +155,7 @@ export class EvidenceQueryHandler {
     if (emergencyCtx) {
       const usedCount = await this._emergency.recordUse(emergencyCtx.auth, request.userId, 'evidence_query');
       executionLog = await this._emergency.recordExecution(emergencyCtx, {
-        platformAddress: whitelistResult.address,
+        platformPublicKeyHash: whitelistResult.publicKeyHash,
         userId: request.userId,
         operation: 'evidence_query',
         executionIndex: usedCount,
@@ -183,14 +183,14 @@ export class EvidenceQueryHandler {
    * 应急授权校验（payload 携带 emergencyAuthorizationJson 时使用）
    * @private
    */
-  async _verifyEmergency(request, platformAddress, operation, actualParams) {
+  async _verifyEmergency(request, platformPublicKeyHash, operation, actualParams) {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
     const result = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,
       signature: request.emergencySignature,
-      platformAddress,
+      platformPublicKeyHash,
       operation,
       userId: request.userId,
       actualParams,

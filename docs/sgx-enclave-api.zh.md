@@ -19,12 +19,14 @@
 ```json
 {
   "payload": "<JSON 字符串>",
-  "platformSignature": "<EIP-191 secp256k1 签名>"
+  "platformSignature": "<ML-DSA-65 签名>",
+  "platformPublicKey": "<ML-DSA-65 公钥>"
 }
 ```
 
 - `payload`：JSON 字符串（string 类型，不是 object）。每个接口对 payload 解析后得到的字段不同，见各接口的 **payload 字段定义**。
-- `platformSignature`：平台对 `payload` 的 EIP-191 `personal_sign` 签名。hex 格式含 `0x` 前缀，132 字符。服务端通过 `ethers.verifyMessage(payload, platformSignature)` 恢复签名者地址，验证该地址是否在链上白名单合约中。
+- `platformSignature`：平台对 `payload` 原文字节的 ML-DSA-65 签名，hex 格式（3309 字节）。平台签名纯粹是身份认证：服务端用 `platformPublicKey` 验签，并验证 `keccak256(platformPublicKey)` 是否在链上合约的平台白名单中。该哈希即平台的身份句柄——授权里写 grantee 时写的就是这个哈希。
+- `platformPublicKey`：平台 ML-DSA-65 公钥，hex 格式（1952 字节）。ML-DSA 签名无法恢复公钥，故公钥随请求一并递进。
 
 验签通过后，服务端执行 `request = JSON.parse(payload)`，后续业务逻辑从解析后的对象取字段。
 
@@ -35,7 +37,8 @@ curl -X POST http://localhost:3000/api/<接口路径> \
   -H "Content-Type: application/json" \
   -d '{
     "payload": "{\"字段1\":\"值1\",\"字段2\":\"值2\"}",
-    "platformSignature": "0xabc123...signature_hex"
+    "platformSignature": "0xabc123...signature_hex",
+    "platformPublicKey": "0xabc123...public_key_hex"
   }'
 ```
 
@@ -234,7 +237,8 @@ webauthnSignature = Passkey.sign(intentHash)
 ```json
 {
   "payload": "{\"purpose\":\"register\",\"userId\":\"user-xxx\"}",
-  "platformSignature": "0x..."
+  "platformSignature": "0x...",
+  "platformPublicKey": "0x..."
 }
 ```
 
@@ -243,7 +247,8 @@ webauthnSignature = Passkey.sign(intentHash)
 ```json
 {
   "payload": "{\"purpose\":\"wallet_create\",\"userId\":\"user-xxx\",\"credentialId\":\"cred-xxx\"}",
-  "platformSignature": "0x..."
+  "platformSignature": "0x...",
+  "platformPublicKey": "0x..."
 }
 ```
 
@@ -546,7 +551,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 |------|------|------|
 | `authorizationId` | string | 授权 ID |
 | `userId` | string | 用户 ID |
-| `grantee` | string | 被授权方地址 |
+| `grantee` | string | 被授权平台的公钥哈希 |
 | `status` | string | 状态：`active` / `revoked` / `expired` / `exceeded` |
 | `totalAmountUsed` | string | 累计已用总额 |
 | `totalCountUsed` | number | 累计已用次数 |
@@ -586,7 +591,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 |------|------|------|------|
 | `userId` | string | 是 | 用户 ID |
 | `authorizationId` | string | 是 | 授权 ID |
-| `grantee` | string[] | 是 | 被授权方地址数组 |
+| `grantee` | string[] | 是 | 被授权平台的公钥哈希数组 |
 | `credentialId` | string | 是 | Passkey 凭证 ID |
 | `scope` | object | 是 | 授权范围（targetAddresses, signingWallets, tokenRestrictions 等） |
 | `timePolicy` | object | 是 | 时间策略（deadline, cronWindows 等） |
@@ -955,7 +960,7 @@ Passkey 注册流程第二步。提交 WebAuthn 注册仪式完成后的响应�
 查询单条授权原文记录，用于争议取证。
 
 payload 区分两种发起方式：
-- **平台发起**：payload 不含 `credentialId`/`webauthnSignature`，服务端验证平台地址在该授权的 grantee 列表中
+- **平台发起**：payload 不含 `credentialId`/`webauthnSignature`，服务端验证平台公钥哈希在该授权的 grantee 列表中
 - **用户发起（平台转发）**：payload 含 `credentialId` + `webauthnSignature`，额外验证 WebAuthn 签名
 
 **用户发起时的前置步骤**：
@@ -981,7 +986,7 @@ payload 区分两种发起方式：
 |------|------|------|
 | `authorizationId` | string | 授权 ID |
 | `userId` | string | 用户 ID |
-| `grantee` | string[] | 被授权方地址列表 |
+| `grantee` | string[] | 被授权平台的公钥哈希列表 |
 | `authorizationJson` | object | 授权原文 JSON |
 | `authorizationHash` | string | 授权原文的 SHA256 哈希（base64url） |
 | `createdAt` | string | 创建时间（ISO 8601） |
@@ -1015,7 +1020,7 @@ payload 区分两种发起方式：
 | `userId` | string | 用户 ID |
 | `records` | array | 授权记录摘要列表 |
 | `records[].authorizationId` | string | 授权 ID |
-| `records[].grantee` | string[] | 被授权方地址列表 |
+| `records[].grantee` | string[] | 被授权平台的公钥哈希列表 |
 | `records[].authorizationHash` | string | 授权原文的 SHA256 哈希 |
 | `records[].createdAt` | string | 创建时间（ISO 8601） |
 
@@ -1073,7 +1078,7 @@ payload 区分两种发起方式：
 **撤销签名（与合约 `revokeAuthorization` 同构，同一份签名既可转发也可上链）**：
 
 ```
-digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 地址 20 字节)
+digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 公钥哈希 32 字节)
 ```
 
 由该用户的 Passkey（P256）对 digest 签名。SGX 校验提交的公钥 X/Y 与 `credentialId` 绑定的 Passkey 一致且签名有效；外层平台签名只证明转发方在白名单内，不能代替用户签名。
@@ -1084,7 +1089,7 @@ digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 地址 20 字�
 |------|------|------|------|
 | `userId` | string | 是 | 用户 ID |
 | `authorizationId` | string | 是 | 要撤销的授权 ID |
-| `grantee` | string | 是 | 被授权平台地址（撤销签名绑定此地址） |
+| `grantee` | string | 是 | 被授权平台的公钥哈希（撤销签名绑定此哈希） |
 | `credentialId` | string | 是 | 签署撤销的 Passkey 凭证 ID |
 | `passkeyPubKeyX` / `passkeyPubKeyY` | string | 是 | Passkey P256 公钥坐标（bytes32 hex） |
 | `signatureR` / `signatureS` | string | 是 | P256 签名（bytes32 hex） |
@@ -1118,7 +1123,7 @@ digest = SHA256(utf8(userId) || utf8(authorizationId) || grantee 地址 20 字�
 | `keys` | array | 三选一 | 批量精确查询：`[{ userId, authorizationId }, ...]`，**单次最多 5 个 key，超过报错** |
 | `userId` | string | 至少一个 key | 用户 ID（主键之一） |
 | `authorizationId` | string | 至少一个 key | 授权 ID（主键之一） |
-| `grantee` | string | 否 | 按被授权平台地址过滤 |
+| `grantee` | string | 否 | 按被授权平台的公钥哈希过滤 |
 | `source` | string | 否 | 按来源过滤：`platform` / `contract` |
 | `page` | number | 否 | 列表查询页码，从 1 开始，默认 1 |
 | `pageSize` | number | 否 | 列表查询每页条数，默认 10，**下限 1、上限 10**，超出范围报错 |

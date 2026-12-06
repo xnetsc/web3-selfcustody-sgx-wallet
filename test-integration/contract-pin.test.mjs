@@ -34,7 +34,7 @@ function makeContractData(tag) {
   return {
     runtimeParams: { session: { importTtlSeconds: 111 }, __tag: tag, attestation: { allowNonRaTls: false } },
     codeRepository: `repo-${tag}`,
-    platformWhitelist: ['0x' + '1'.repeat(40)],
+    platformWhitelist: ['0x' + '1'.repeat(64)],
     enclaveWhitelist: [
       { mrenclave: `mre-${tag}`, mrsigner: 'sgn', isvprodid: 0, isvsvn: 0, description: 'd' },
     ],
@@ -174,9 +174,9 @@ test('3. 钉住合约不可达 → 使用最后已知快照，不回退 env/默�
   assert.equal(client._contractAddress, IDENTITY_A.contractAddress);
   // 使用最后已知快照（A），而不是空 / env
   assert.equal(client.getCodeRepository(), 'repo-A');
-  assert.deepEqual(client.getPlatformWhitelist(), ['0x' + '1'.repeat(40)]);
+  assert.deepEqual(client.getPlatformWhitelist(), ['0x' + '1'.repeat(64)]);
   assert.equal(client.getRuntimeParams().__tag, 'A');
-  assert.equal(client.isPlatformWhitelisted('0x' + '1'.repeat(40)), true);
+  assert.equal(client.isPlatformWhitelisted('0x' + '1'.repeat(64)), true);
   client.close();
 });
 
