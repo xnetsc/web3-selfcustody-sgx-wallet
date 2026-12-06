@@ -53,8 +53,6 @@ CREATE TABLE IF NOT EXISTS wallets (
     private_key TEXT NOT NULL,
     derivation_path TEXT,
     export_locked INTEGER NOT NULL DEFAULT 0,
-    pqc_public_key TEXT,
-    pqc_private_key TEXT,
     created_at TEXT NOT NULL,
     _hlc TEXT NOT NULL DEFAULT '0',
     UNIQUE (user_id, chain_id, address)
@@ -494,11 +492,6 @@ export function initializeSchema(db) {
     const walletCols = db.pragma('table_info(wallets)').map((c) => c.name);
     if (walletCols.length > 0 && !walletCols.includes('export_locked')) {
         db.exec('ALTER TABLE wallets ADD COLUMN export_locked INTEGER NOT NULL DEFAULT 0');
-    }
-    // 存量库补列：账户成对 PQC 钥匙（存量行为空 = 无成对钥匙，新建行才生成）
-    if (walletCols.length > 0 && !walletCols.includes('pqc_public_key')) {
-        db.exec('ALTER TABLE wallets ADD COLUMN pqc_public_key TEXT');
-        db.exec('ALTER TABLE wallets ADD COLUMN pqc_private_key TEXT');
     }
     // 存量库改列名：应急执行日志的平台身份由地址改为公钥哈希
     const emgLogCols = db.pragma('table_info(emergency_execution_logs)').map((c) => c.name);

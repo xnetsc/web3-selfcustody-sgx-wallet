@@ -213,7 +213,7 @@ export class KeyExporter {
 
         // 查询该 walletId 下的所有行
         const walletRows = conn.query(
-          'SELECT user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key FROM wallets WHERE user_id = ? AND wallet_id = ?',
+          'SELECT user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path FROM wallets WHERE user_id = ? AND wallet_id = ?',
           [userId, walletId]
         );
         if (walletRows.length === 0) {
@@ -432,8 +432,6 @@ export class KeyExporter {
         address: row.address,
         privateKey: row.private_key,
         derivationPath: row.derivation_path || null,
-        pqcPublicKey: row.pqc_public_key || null,
-        pqcPrivateKey: row.pqc_private_key || null,
       });
     }
     return {
@@ -460,8 +458,6 @@ export class KeyExporter {
           address: k.address,
           privateKey: k.privateKey,
           derivationPath: k.derivationPath || null,
-          pqcPublicKey: k.pqcPublicKey || null,
-          pqcPrivateKey: k.pqcPrivateKey || null,
         })),
       })),
     };

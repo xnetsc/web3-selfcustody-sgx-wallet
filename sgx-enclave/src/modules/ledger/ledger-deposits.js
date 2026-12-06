@@ -19,7 +19,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow } from '../../utils/monotonic-clock.js';
 import { generateMnemonic, deriveWallet } from '../wallet-management/hd-wallet.js';
-import { generateAccountPqcKeyPair } from '../pqc/account-keys.js';
 import { normalizeAssetId } from './ledger-core.js';
 
 const EVM_COIN_TYPE = 60;
@@ -97,12 +96,11 @@ export class LedgerDepositService {
       const walletId = uuidv4();
       const ts = getMonotonicSqliteNow();
       // 普通钱包行 + 永久禁止导出标记，与归属映射同一次写入
-      const pair = generateAccountPqcKeyPair();
       conn.query(
-        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, export_locked, pqc_public_key, pqc_private_key, created_at, _hlc)
-         VALUES (?, ?, 'native', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, export_locked, created_at, _hlc)
+         VALUES (?, ?, 'native', ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         [ownerUserId, walletId, mnemonic, Number(chainId), EVM_COIN_TYPE, derived.address,
-         derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, ts, this._engine.hlc.tick()]
+         derived.privateKey, derived.derivationPath, ts, this._engine.hlc.tick()]
       );
       conn.query(
         `INSERT INTO ledger_deposit_addresses (ledger_id, user_id, chain_id, address, owner_user_id, wallet_id, created_at, _hlc)

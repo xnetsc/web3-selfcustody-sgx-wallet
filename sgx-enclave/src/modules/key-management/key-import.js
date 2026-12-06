@@ -17,7 +17,6 @@
 
 import crypto from 'crypto';
 import { decrypt } from './ecdh.js';
-import { generateAccountPqcKeyPair } from '../pqc/account-keys.js';
 import { validateMnemonic, deriveWallet, privateKeyToAddress } from '../wallet-management/hd-wallet.js';
 import { createConnProxy } from '../../sync/sync-adapter.js';
 import { getMonotonicSqliteNow } from '../../utils/monotonic-clock.js';
@@ -148,11 +147,10 @@ export class KeyImporter {
 
     if (importType === 'private_key') {
       const address = privateKeyToAddress(plaintext);
-      const pair = generateAccountPqcKeyPair();
       conn.query(
-        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, pqc_public_key, pqc_private_key, created_at, _hlc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [userId, finalWalletId, 'imported_key', null, chains[0].chainId, chains[0].coinType, address, plaintext, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
+        `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, created_at, _hlc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [userId, finalWalletId, 'imported_key', null, chains[0].chainId, chains[0].coinType, address, plaintext, getMonotonicSqliteNow(), ts]
       );
       result = { walletId: finalWalletId, address };
     } else if (importType === 'mnemonic') {
@@ -170,11 +168,10 @@ export class KeyImporter {
       for (const chain of chains) {
         if (existingChainIds.has(chain.chainId)) continue;
         const derived = deriveWallet(plaintext, chain.coinType);
-        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [userId, finalWalletId, 'imported_mnemonic', plaintext, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [userId, finalWalletId, 'imported_mnemonic', plaintext, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, getMonotonicSqliteNow(), ts]
         );
         wallets.push({
           chainId: chain.chainId,
@@ -262,11 +259,10 @@ export class KeyImporter {
 
       if (item.type === 'private_key') {
         const address = privateKeyToAddress(item.data);
-        const pair = generateAccountPqcKeyPair();
         conn.query(
-          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, pqc_public_key, pqc_private_key, created_at, _hlc)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [itemUserId, itemWalletId, 'imported_key', null, item.chains[0].chainId, item.chains[0].coinType, address, item.data, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
+          `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, created_at, _hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [itemUserId, itemWalletId, 'imported_key', null, item.chains[0].chainId, item.chains[0].coinType, address, item.data, getMonotonicSqliteNow(), ts]
         );
         results.push({ walletId: itemWalletId, address });
       } else if (item.type === 'mnemonic') {
@@ -276,11 +272,10 @@ export class KeyImporter {
         const wallets = [];
         for (const chain of item.chains) {
           const derived = deriveWallet(item.data, chain.coinType);
-          const pair = generateAccountPqcKeyPair();
           conn.query(
-            `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, pqc_public_key, pqc_private_key, created_at, _hlc)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [itemUserId, itemWalletId, 'imported_mnemonic', item.data, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, pair.publicKey, pair.secretKey, getMonotonicSqliteNow(), ts]
+            `INSERT INTO wallets (user_id, wallet_id, wallet_type, mnemonic, chain_id, coin_type, address, private_key, derivation_path, created_at, _hlc)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [itemUserId, itemWalletId, 'imported_mnemonic', item.data, chain.chainId, chain.coinType, derived.address, derived.privateKey, derived.derivationPath, getMonotonicSqliteNow(), ts]
           );
           wallets.push({
             chainId: chain.chainId,
