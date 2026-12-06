@@ -2,8 +2,10 @@
  * 私钥导入流程 API
  * 两步导入：初始化（密钥交换）→ 完成导入（解密并存储）
  *
- * 支持两种密钥交换方式：
- * - ECDH（默认）：不传 rsaPublicKey，返回 SGX ECDH 公钥（prime256v1）
+ * 支持四种密钥交换方式，由客户端选定（传哪种用哪种）：
+ * - 混合（默认）：不传 rsaPublicKey 与 keyType，返回 SGX ECDH 公钥 + ML-KEM 公钥
+ * - PQC：传 keyType='pqc'，只用 ML-KEM-768 协商，返回 SGX KEM 公钥
+ * - ECDH：传 keyType='ecdh'，返回 SGX ECDH 公钥（prime256v1）
  * - RSA：传入 rsaPublicKey，返回 RSA 加密后的 AES-256 密钥
  * 加密使用 AES-256-GCM
  *
@@ -44,9 +46,11 @@ export class KeyImportHandler {
    *
    * 强制要求用户 WebAuthn Passkey 签名。
    *
-   * payload JSON: { userId, credentialId, importType, webauthnSignature, rawChallenge, userIntentJson, rsaPublicKey? }
-   * - 不传 rsaPublicKey：ECDH 模式，返回 enclavePublicKey
+   * payload JSON: { userId, credentialId, importType, webauthnSignature, rawChallenge, userIntentJson, rsaPublicKey?, keyType? }
    * - 传入 rsaPublicKey：RSA 模式，返回 encryptedAESKey
+   * - 传 keyType='pqc'：PQC 模式，只用 ML-KEM 协商，返回 enclaveKemPublicKey
+   * - 传 keyType='ecdh'：ECDH 模式，返回 enclavePublicKey
+   * - 都不传（或 keyType='hybrid'）：混合模式，返回 enclavePublicKey + enclaveKemPublicKey
    * - TTL 由服务端 runtimeParams.session.importTtlSeconds 控制（默认 300 秒），调用方不可指定
    *
    * userIntentJson: { purpose: "key_import_init", userId, importType }
@@ -96,12 +100,14 @@ export class KeyImportHandler {
       console.log(`[KeyImport] handleInit: WebAuthn verification passed`);
     }
 
-    // 4. 创建导入会话（根据是否传入 rsaPublicKey 决定密钥交换方式）
+    // 4. 创建导入会话（客户端传哪种密钥交换参数就用哪种：rsaPublicKey → RSA，
+    //    keyType='pqc'/'ecdh' → 对应单算法协商，都不传 → 混合）
     const session = await this._keyImporter.initImport(
       request.userId,
       request.importType,
       this._keyImporter._importTtlSeconds,
-      request.rsaPublicKey || null
+      request.rsaPublicKey || null,
+      request.keyType || null
     );
 
     console.log(`[KeyImport] handleInit: session created, sessionId=${session.sessionId}, keyType=${session.keyType}`);
@@ -114,6 +120,8 @@ export class KeyImportHandler {
 
     if (session.keyType === 'hybrid') {
       response.enclavePublicKey = session.enclavePublicKey;
+      response.enclaveKemPublicKey = session.enclaveKemPublicKey;
+    } else if (session.keyType === 'pqc') {
       response.enclaveKemPublicKey = session.enclaveKemPublicKey;
     } else if (session.keyType === 'ecdh') {
       response.enclavePublicKey = session.enclavePublicKey;
@@ -129,7 +137,9 @@ export class KeyImportHandler {
    *
    * 强制要求用户 WebAuthn Passkey 签名。
    *
-   * payload JSON: { sessionId, userId, credentialId, webauthnSignature, rawChallenge, userIntentJson, encryptedData, peerPublicKey?, walletId?, chains? }
+   * payload JSON: { sessionId, userId, credentialId, webauthnSignature, rawChallenge, userIntentJson, encryptedData, peerPublicKey?, kemCiphertext?, walletId?, chains? }
+   * - 混合模式：peerPublicKey 与 kemCiphertext 都必填
+   * - PQC 模式：kemCiphertext 必填，peerPublicKey 无需
    * - ECDH 模式：peerPublicKey 必填
    * - RSA 模式：peerPublicKey 无需（当前会话已存储 AES 密钥）
    *

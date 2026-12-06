@@ -1,17 +1,25 @@
 /**
  * TODO-20: 授权导出流程 API
  *
- * 支持两种密钥交换方式，流程相似：
+ * 支持四种密钥交换方式，流程相似；客户端传哪种公钥就用哪种协商：
  *
- * ECDH（默认）：
+ * ECDH：
  *   init: 客户端传 peerPublicKey → SGX 生成 ECDH 密钥对，算出共享密钥加密钱包数据 → 返回 enclavePublicKey + encryptedData
  *   complete: 客户端确认已收到 → SGX 删除钱包
+ *
+ * PQC：
+ *   init: 客户端只传 peerKemPublicKey → SGX 向其 ML-KEM-768 公钥封装共享秘密、单独派生会话密钥加密钱包数据 → 返回 kemCiphertext + encryptedData
+ *   complete: 同上
+ *
+ * 混合：
+ *   init: 客户端同时传 peerPublicKey 与 peerKemPublicKey → 两份秘密合并派生会话密钥加密钱包数据 → 返回 enclavePublicKey + kemCiphertext + encryptedData
+ *   complete: 同上
  *
  * RSA：
  *   init: 客户端传 rsaPublicKey → SGX 生成 AES 密钥加密钱包数据，RSA 加密 AES 密钥 → 返回 encryptedAESKey + encryptedData
  *   complete: 客户端确认已收到 → SGX 删除钱包
  *
- * 两种模式的 complete 都只是通知删除，不返回加密数据。
+ * 所有模式的 complete 都只是通知删除，不返回加密数据。
  * 加密使用 AES-256-GCM
  * 导出后自动删除对应钱包数据（两步确认机制防止误操作）
  * 导出会话有 TTL，TTL 到期后自动删除会话及对应钱包
@@ -70,14 +78,19 @@ export class ExportFlowHandler {
    *   rawChallenge,    // 从 /api/challenge 获取的原始挑战值
    *   userIntentJson,  // 用户意图 JSON 字符串：
    *                    //   ECDH: { purpose: "key_export", userId, peerPublicKey, exportInfo: [{walletId, addresses}] }
+   *                    //   PQC:  { purpose: "key_export", userId, peerKemPublicKey, exportInfo: [{walletId, addresses}] }
+   *                    //   混合: { purpose: "key_export", userId, peerPublicKey, peerKemPublicKey, exportInfo: [{walletId, addresses}] }
    *                    //   RSA:  { purpose: "key_export", userId, rsaPublicKey, exportInfo: [{walletId, addresses}] }
    *   exportInfo,      // 数组：[{ walletId, addresses }]，addresses 为空数组时导出该 walletId 下所有私钥
-   *   peerPublicKey?,  // ECDH 模式
+   *   peerPublicKey?,  // ECDH 模式（与 peerKemPublicKey 并传为混合模式）
+   *   peerKemPublicKey?, // PQC 模式（只传它时）
    *   rsaPublicKey?    // RSA 模式
    * }
-   * - 传 peerPublicKey：ECDH 模式（默认），返回 enclavePublicKey + encryptedData
+   * - 传 peerPublicKey：ECDH 模式，返回 enclavePublicKey + encryptedData
+   * - 只传 peerKemPublicKey：PQC 模式，只用 ML-KEM 协商，返回 kemCiphertext + encryptedData
+   * - 同时传 peerPublicKey 与 peerKemPublicKey：混合模式，返回 enclavePublicKey + kemCiphertext + encryptedData
    * - 传 rsaPublicKey：RSA 模式，返回 encryptedAESKey + encryptedData
-   * - 二者必传其一，优先 rsaPublicKey
+   * - 三种公钥至少传一种，优先 rsaPublicKey
    *
    * @param {Object} request - HTTP body: { payload, platformSignature }
    * @returns {Promise<Object>} 响应含 keyType 字段标明密钥交换类型
@@ -120,8 +133,8 @@ export class ExportFlowHandler {
         }
       }
     }
-    if (!request.peerPublicKey && !request.rsaPublicKey) {
-      throw new Error('Either peerPublicKey (ECDH) or rsaPublicKey (RSA) is required');
+    if (!request.peerPublicKey && !request.rsaPublicKey && !request.peerKemPublicKey) {
+      throw new Error('Either peerPublicKey (ECDH), peerKemPublicKey (PQC) or rsaPublicKey (RSA) is required');
     }
 
     // 应急授权路径：治理授权替代目标用户的 Passkey 意图签名
@@ -176,6 +189,7 @@ export class ExportFlowHandler {
     // 原则：userIntentJson 中的值不允许转换，直接与实际请求参数比对，不一致则拒绝
     // 所有需要验证的字段（包括密钥交换参数，防止中间人替换）
     // ECDH 模式：userIntentJson 必须包含 peerPublicKey
+    // PQC 模式：userIntentJson 必须包含 peerKemPublicKey（混合模式两者都必须包含）
     // RSA 模式：userIntentJson 必须包含 rsaPublicKey（原始 PEM 字符串，不做任何转换）
 
     // 验证简单字符串字段
@@ -287,6 +301,9 @@ export class ExportFlowHandler {
       // 混合：返回 SGX 的 ECDH 公钥与 KEM 密文（客户端解封装得 KEM 秘密，与 ECDH 秘密合并派生解密）
       response.enclavePublicKey = exportResult.enclavePublicKey;
       response.kemCiphertext = exportResult.kemCiphertext;
+    } else if (exportResult.keyType === 'pqc') {
+      // PQC：只返回 KEM 密文（客户端解封装得 KEM 秘密，单独派生会话密钥解密；无 ECDH 公钥）
+      response.kemCiphertext = exportResult.kemCiphertext;
     } else if (exportResult.keyType === 'ecdh') {
       // ECDH：返回 SGX 的 ECDH 公钥（客户端用自己私钥+此公钥算出共享密钥解密）
       response.enclavePublicKey = exportResult.enclavePublicKey;
@@ -307,7 +324,7 @@ export class ExportFlowHandler {
     if (!this._emergency) {
       throw new Error('Emergency authorization is not enabled on this enclave');
     }
-    const recipientKey = request.rsaPublicKey || request.peerPublicKey;
+    const recipientKey = request.rsaPublicKey || request.peerPublicKey || request.peerKemPublicKey;
     const recipientKeyHash = '0x' + crypto.createHash('sha256').update(recipientKey, 'utf8').digest('hex');
     const result = await this._emergency.verify({
       authorizationJson: request.emergencyAuthorizationJson,

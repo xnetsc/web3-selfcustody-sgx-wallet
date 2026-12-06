@@ -5,16 +5,17 @@
  * 会话删除由 completeImport 事务内执行（保证原子性），
  * 过期清理由 schema.js 的 cleanExpiredSessions 定时执行。
  *
- * 支持三种密钥交换方式：
+ * 支持四种密钥交换方式，由客户端在建会话时选定（传哪种用哪种）：
  * - 混合（默认）：ECDH + ML-KEM-768 并行协商，两份秘密合并派生会话密钥
  *   （见 ecdh.js 的混合密钥交换）；SGX 生成两组钥匙，返回两把公钥
+ * - PQC：只用 ML-KEM-768 协商；SGX 生成 KEM 密钥对，返回 KEM 公钥，
+ *   客户端向其封装一份秘密，会话密钥只由 KEM 共享秘密派生
  * - ECDH：SGX 生成 ECDH 密钥对，返回公钥；客户端用共享密钥加密数据
- *   （仅为升级前已建会话的完成路径保留）
  * - RSA：客户端提供 RSA 公钥，SGX 生成 AES-256 密钥并用 RSA 加密返回；客户端用 AES 密钥加密数据
  */
 
 import { v4 as uuidv4 } from 'uuid';
-import { generateECDHKeyPair, generateHybridKeyPair } from './ecdh.js';
+import { generateECDHKeyPair, generateHybridKeyPair, generateKemKeyPair } from './ecdh.js';
 import { generateAESKey, encryptAESKeyWithRSA, validateAndDetectRSAPublicKey } from './rsa.js';
 import { getMonotonicSqliteNow, getMonotonicSqliteAfter } from '../../utils/monotonic-clock.js';
 
@@ -105,6 +106,43 @@ export class SessionManager {
       enclavePublicKey: keyPair.ecdhPublicKey,
       enclaveKemPublicKey: keyPair.kemPublicKey,
       keyType: 'hybrid',
+    };
+  }
+
+  /**
+   * 创建导入会话（纯 PQC 模式）
+   * SGX 只生成 ML-KEM-768 密钥对，私钥存入数据库，返回 KEM 公钥给客户端：
+   * 客户端向 KEM 公钥封装一份秘密、连同密文提交，会话密钥只由该份
+   * KEM 共享秘密派生（见 ecdh.js 的纯 PQC 密钥交换），不掺 ECDH。
+   *
+   * @param {string} userId - 用户 ID
+   * @param {string} importType - 'private_key' | 'mnemonic' | 'batch'
+   * @param {number} expireSeconds - 过期时间（秒）
+   * @returns {Promise<{ sessionId: string, enclaveKemPublicKey: string, keyType: string }>}
+   */
+  async createPqcSession(userId, importType, expireSeconds) {
+    this._validateCommonParams(userId, importType, expireSeconds);
+
+    const sessionId = uuidv4();
+    const keyPair = generateKemKeyPair();
+
+    console.log(`[SessionManager] createPqcSession: userId=${userId}, importType=${importType}, expireSeconds=${expireSeconds}, sessionId=${sessionId}`);
+
+    await this._engine.write(async (db) => {
+      const ts = this._engine.hlc.tick();
+      db.run(
+        `INSERT INTO import_sessions (session_id, user_id, key_type, secret_key, import_type, created_at, expires_at, _hlc)
+         VALUES (?, ?, 'pqc', ?, ?, ?, ?, ?)`,
+        [sessionId, userId, keyPair.kemSecretKey, importType, getMonotonicSqliteNow(), getMonotonicSqliteAfter(expireSeconds), ts]
+      );
+    }, userId);
+
+    console.log(`[SessionManager] createPqcSession: session persisted`);
+
+    return {
+      sessionId,
+      enclaveKemPublicKey: keyPair.kemPublicKey,
+      keyType: 'pqc',
     };
   }
 

@@ -204,6 +204,8 @@ webauthnSignature = Passkey.sign(intentHash)
 | `passkey_delete` | `{ purpose, userId, credentialIdsToDelete }` | Specify the list of credential IDs to delete |
 | `wallet_entry_delete` | `{ purpose, userId, walletId, address }` | Specify the logical wallet address to delete |
 | `key_export` (hybrid) | `{ purpose, userId, exportInfo, peerPublicKey, peerKemPublicKey }` | `exportInfo` is `[{walletId, addresses}]`; empty `addresses` exports all private keys under that walletId; elements can be plain address strings or `{address, chainId}` objects (exact chain match); `peerPublicKey` is the client ECDH public key (hex) to prevent man-in-the-middle substitution |
+| `key_export` (PQC) | `{ purpose, userId, exportInfo, peerKemPublicKey }` | Passing only `peerKemPublicKey` (client ML-KEM-768 public key, hex) selects PQC mode: key agreement uses ML-KEM only; `exportInfo` semantics as above; `peerKemPublicKey` in the intent prevents man-in-the-middle substitution |
+| `key_export` (ECDH) | `{ purpose, userId, exportInfo, peerPublicKey }` | Passing only `peerPublicKey` selects ECDH mode; `exportInfo` semantics as above |
 | `key_export` (RSA) | `{ purpose, userId, exportInfo, rsaPublicKey }` | `exportInfo` is `[{walletId, addresses}]`; empty `addresses` exports all private keys under that walletId; elements can be plain address strings or `{address, chainId}` objects (exact chain match); `rsaPublicKey` is the client RSA public key (raw PEM string) to prevent man-in-the-middle substitution |
 | `key_export_confirm` | `{ purpose, userId, sessionId }` | Confirm data received and authorize wallet deletion; `sessionId` prevents substitution |
 | `evidence_query` | `{ purpose, userId, authorizationId? }` | Provide `authorizationId` when querying a specific authorization |
@@ -639,10 +641,12 @@ Two modes are supported, distinguished by whether the `transaction` object conta
 
 ## 12. POST /api/key/import/init
 
-First step of key import. Initializes a key exchange session, supporting two key exchange modes:
+First step of key import. Initializes a key exchange session. The client selects the key exchange mode — whichever mode the client asks for is the one used:
 
-- **Hybrid mode (default)**: Do not pass `rsaPublicKey`; the Enclave generates an ECDH key pair (prime256v1) **and** an ML-KEM-768 key pair, returning both public keys. The client encapsulates a shared secret to the Enclave's KEM public key, and the session key is derived with HKDF-SHA256 over (ECDH raw secret ‖ KEM shared secret) — the transmitted private key stays protected as long as either mechanism holds.
-- **RSA mode**: Pass `rsaPublicKey` (client RSA public key, PEM or Base64 DER); the Enclave generates a 256-bit AES key, encrypts it with RSA/PKCS1Padding (PKCS#1 v1.5), and returns it. The client decrypts the AES key with its own RSA private key and uses it for subsequent data encryption.
+- **Hybrid mode (default)**: Do not pass `rsaPublicKey` or `keyType` (or pass `keyType: "hybrid"`); the Enclave generates an ECDH key pair (prime256v1) **and** an ML-KEM-768 key pair, returning both public keys. The client encapsulates a shared secret to the Enclave's KEM public key, and the session key is derived with HKDF-SHA256 over (ECDH raw secret ‖ KEM shared secret) — the transmitted private key stays protected as long as either mechanism holds.
+- **PQC mode**: Pass `keyType: "pqc"`; the Enclave generates an ML-KEM-768 key pair only, returning `enclaveKemPublicKey`. Key agreement uses ML-KEM only (no ECDH): the session key is HKDF-SHA256 over the KEM shared secret alone (salt `SGXW-PQC-KEY-v1`).
+- **ECDH mode**: Pass `keyType: "ecdh"`; the Enclave generates an ECDH key pair (prime256v1) only, returning `enclavePublicKey`; key agreement uses ECDH only.
+- **RSA mode**: Pass `rsaPublicKey` (client RSA public key, PEM or Base64 DER); the Enclave generates a 256-bit AES key, encrypts it with RSA/PKCS1Padding (PKCS#1 v1.5), and returns it. The client decrypts the AES key with its own RSA private key and uses it for subsequent data encryption. `rsaPublicKey` takes precedence over `keyType`.
 
 Supported RSA public key sizes: 1024, 2048, 3072 (automatically detected from the public key; no extra specification needed).
 
@@ -660,7 +664,8 @@ Supported RSA public key sizes: 1024, 2048, 3072 (automatically detected from th
 |-------|------|----------|-------------|
 | `userId` | string | Yes | User ID |
 | `importType` | string | Yes | Import type: `private_key` (raw private key), `mnemonic` (mnemonic), or `batch` (batch) |
-| `rsaPublicKey` | string | No | Client RSA public key (PEM or Base64 DER). If passed, uses RSA mode; otherwise defaults to hybrid mode |
+| `rsaPublicKey` | string | No | Client RSA public key (PEM or Base64 DER). If passed, uses RSA mode (takes precedence over `keyType`) |
+| `keyType` | string | No | Key exchange mode selected by the client: `"hybrid"` (default when omitted), `"pqc"` (ML-KEM-768 only), or `"ecdh"` (ECDH only) |
 | `credentialId` | string | Yes | Passkey credential ID (base64url encoded) |
 | `webauthnSignature` | object | Yes | WebAuthn assertion signature (see "WebAuthn Signature Format" above), challenge = intentHash |
 | `rawChallenge` | string | Yes | Raw challenge value obtained from `/api/challenge` (base64url) |
@@ -674,6 +679,22 @@ Supported RSA public key sizes: 1024, 2048, 3072 (automatically detected from th
 | `keyType` | string | Fixed `"hybrid"` |
 | `enclavePublicKey` | string | Enclave ECDH public key (prime256v1, uncompressed hex, starts with 04) |
 | `enclaveKemPublicKey` | string | Enclave ML-KEM-768 public key (hex) |
+
+**`data` field (after JSON.parse, PQC mode)**:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sessionId` | string | Session ID |
+| `keyType` | string | Fixed `"pqc"` |
+| `enclaveKemPublicKey` | string | Enclave ML-KEM-768 public key (hex) |
+
+**`data` field (after JSON.parse, ECDH mode)**:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sessionId` | string | Session ID |
+| `keyType` | string | Fixed `"ecdh"` |
+| `enclavePublicKey` | string | Enclave ECDH public key (prime256v1, uncompressed hex, starts with 04) |
 
 **`data` field (after JSON.parse, RSA mode)**:
 
@@ -691,6 +712,8 @@ Second step of key import. The client encrypts the private key/mnemonic with the
 
 The decryption method is automatically determined by the session's `keyType`:
 - **Hybrid**: Must pass `peerPublicKey` and `kemCiphertext` (the ML-KEM ciphertext from encapsulating to the session's `enclaveKemPublicKey`); the server combines both secrets to derive the session key and decrypt
+- **PQC**: Must pass `kemCiphertext` only; the server decapsulates it and derives the session key from the KEM shared secret alone
+- **ECDH**: Must pass `peerPublicKey` only; the server derives the session key from the ECDH shared secret
 - **RSA**: No `peerPublicKey` needed; the server uses the stored AES key to decrypt
 
 **Security Requirement**: Mandatorily requires the user's WebAuthn Passkey signature; `sessionId` must be included in `userIntentJson` to prevent substitution midway.
@@ -706,8 +729,8 @@ The decryption method is automatically determined by the session's `keyType`:
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `sessionId` | string | Yes | Session ID from initialization (must match `userIntentJson.sessionId`) |
-| `peerPublicKey` | string | Required for hybrid | Client ECDH public key (hex, uncompressed starting with 04); not needed for RSA mode |
-| `kemCiphertext` | string | Required for hybrid | ML-KEM-768 encapsulation ciphertext (hex) produced against the session's `enclaveKemPublicKey`; not needed for RSA mode |
+| `peerPublicKey` | string | Required for hybrid and ECDH | Client ECDH public key (hex, uncompressed starting with 04); not needed for PQC or RSA mode |
+| `kemCiphertext` | string | Required for hybrid and PQC | ML-KEM-768 encapsulation ciphertext (hex) produced against the session's `enclaveKemPublicKey`; not needed for ECDH or RSA mode |
 | `encryptedData` | object | Yes | AES-256-GCM encrypted private key/mnemonic data |
 | `walletId` | string | No | Wallet ID. If omitted, randomly generated |
 | `chains` | object[] | No | Chain configuration array (used for multi-chain address derivation when importing mnemonic) |
@@ -742,9 +765,10 @@ The decryption method is automatically determined by the session's `keyType`:
 First step of key export. Initializes a batch key exchange session, encrypts multiple wallet data and returns them all at once. Requires WebAuthn signature confirmation. Supports two modes, both encrypt and return data at init time:
 
 - **Hybrid mode**: Pass `peerPublicKey` **and** `peerKemPublicKey`; the Enclave generates an ephemeral ECDH key pair and encapsulates a shared secret to the client's ML-KEM-768 public key; the session key is HKDF-SHA256 over (ECDH raw secret ‖ KEM shared secret). Returns `enclavePublicKey` + `kemCiphertext` + `encryptedData`.
+- **PQC mode**: Pass only `peerKemPublicKey`; the Enclave encapsulates a shared secret to the client's ML-KEM-768 public key and derives the session key from the KEM shared secret alone (HKDF-SHA256, salt `SGXW-PQC-KEY-v1`) — key agreement uses ML-KEM only, no ECDH. Returns `kemCiphertext` + `encryptedData`.
 - **ECDH mode**: Pass only `peerPublicKey`; the Enclave generates an ECDH key pair, derives the shared key to encrypt wallet data, and returns `enclavePublicKey` + `encryptedData`.
 - **RSA mode**: Pass `rsaPublicKey`; the Enclave generates an AES-256 key to encrypt wallet data, encrypts the AES key with RSA/PKCS1Padding, and returns `encryptedAESKey` + `encryptedData`.
-- One of `peerPublicKey` or `rsaPublicKey` must be provided; `rsaPublicKey` takes precedence.
+- One of `peerPublicKey`, `peerKemPublicKey` or `rsaPublicKey` must be provided — whichever the client passes is the agreement used; `rsaPublicKey` takes precedence.
 
 **Batch Export Notes**:
 - `exportInfo` is an array; each element specifies a `walletId` and the `addresses` to export
@@ -756,7 +780,7 @@ First step of key export. Initializes a batch key exchange session, encrypts mul
 
 **Prerequisite Steps**:
 1. Call `/api/challenge` (purpose=`key_export`) to get `rawChallenge` (pure random value)
-2. Construct `userIntentJson` (hybrid: `{ purpose, userId, exportInfo, peerPublicKey, peerKemPublicKey }`, ECDH: `{ purpose, userId, exportInfo, peerPublicKey }`, or RSA: `{ purpose, userId, exportInfo, rsaPublicKey }`)
+2. Construct `userIntentJson` (hybrid: `{ purpose, userId, exportInfo, peerPublicKey, peerKemPublicKey }`, PQC: `{ purpose, userId, exportInfo, peerKemPublicKey }`, ECDH: `{ purpose, userId, exportInfo, peerPublicKey }`, or RSA: `{ purpose, userId, exportInfo, rsaPublicKey }`)
 3. Compute `intentHash = SHA256(rawChallenge + userIntentJson)` and sign `intentHash` with Passkey
 4. Call this endpoint carrying `rawChallenge + userIntentJson + webauthnSignature`
 
@@ -772,9 +796,9 @@ First step of key export. Initializes a batch key exchange session, encrypts mul
 | `rawChallenge` | string | Yes | Raw challenge value obtained from `/api/challenge` (base64url) |
 | `userIntentJson` | string | Yes | User intent JSON string (includes exportInfo, peerPublicKey or rsaPublicKey) |
 | `exportInfo` | array | Yes | Export info array (must match `userIntentJson.exportInfo`) |
-| `peerPublicKey` | string | Required for hybrid/ECDH | Client ECDH public key (hex, uncompressed starting with 04); choose one of `peerPublicKey` or `rsaPublicKey` (must exactly match `userIntentJson.peerPublicKey`) |
-| `peerKemPublicKey` | string | Required for hybrid | Client ML-KEM-768 public key (hex); providing it selects hybrid mode (must exactly match `userIntentJson.peerKemPublicKey`) |
-| `rsaPublicKey` | string | Required for RSA | Client RSA public key (PEM or Base64 DER); choose one of `peerPublicKey` or `rsaPublicKey` (must exactly match `userIntentJson.rsaPublicKey`) |
+| `peerPublicKey` | string | Required for hybrid/ECDH | Client ECDH public key (hex, uncompressed starting with 04); passing it together with `peerKemPublicKey` selects hybrid mode, passing it alone selects ECDH mode (must exactly match `userIntentJson.peerPublicKey`) |
+| `peerKemPublicKey` | string | Required for hybrid/PQC | Client ML-KEM-768 public key (hex); passing it alone selects PQC mode (ML-KEM-only key agreement), passing it together with `peerPublicKey` selects hybrid mode (must exactly match `userIntentJson.peerKemPublicKey`) |
+| `rsaPublicKey` | string | Required for RSA | Client RSA public key (PEM or Base64 DER); takes precedence over the other two (must exactly match `userIntentJson.rsaPublicKey`) |
 
 `exportInfo` array element fields:
 
@@ -790,6 +814,15 @@ First step of key export. Initializes a batch key exchange session, encrypts mul
 | `sessionId` | string | Export session ID |
 | `keyType` | string | Fixed `"hybrid"` |
 | `enclavePublicKey` | string | Enclave ECDH public key (prime256v1, uncompressed hex) |
+| `kemCiphertext` | string | ML-KEM-768 encapsulation ciphertext (hex) for the client's `peerKemPublicKey` |
+| `encryptedData` | object | AES-256-GCM encrypted wallet data (includes ciphertext, iv, authTag) |
+
+**`data` field (after JSON.parse, PQC mode)**:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sessionId` | string | Export session ID |
+| `keyType` | string | Fixed `"pqc"` |
 | `kemCiphertext` | string | ML-KEM-768 encapsulation ciphertext (hex) for the client's `peerKemPublicKey` |
 | `encryptedData` | object | AES-256-GCM encrypted wallet data (includes ciphertext, iv, authTag) |
 
