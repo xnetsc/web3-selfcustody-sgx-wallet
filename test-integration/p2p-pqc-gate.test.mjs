@@ -65,7 +65,7 @@ function makeRegistryStub(identities, registered) {
   };
 }
 
-async function makeNode({ which, port, peerUrls, registry, identity }) {
+async function makeNode({ which, port, peerUrls, registry, identity, allowNonRaTls = false }) {
   const { certPem, keyPem } = await generateRaTlsCertificate({
     produceQuote: async () => null,
     subjectCommonName: 'SGX RA-TLS',
@@ -81,7 +81,7 @@ async function makeNode({ which, port, peerUrls, registry, identity }) {
     contractClient: registry,
     pqcIdentity: identity,
     getMinQuorum: () => 1,
-    raTlsOptions: { certPath, keyPem, allowNonRaTls: false },
+    raTlsOptions: { certPath, keyPem, allowNonRaTls },
     verifier: null,
   });
   return mgr;
@@ -139,6 +139,40 @@ test('PQC gate: identity present but no contract client — gate is broken and r
   try {
     assert.equal(a._pqcGateBroken, true);
     assert.equal(b._pqcGateBroken, true);
+    await a.start();
+    await b.start();
+    await sleep(3000);
+    assert.equal(a._peerWsMap.size, 0);
+    assert.equal(b._peerWsMap.size, 0);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate: mandatory whenever an identity exists, even with allowNonRaTls=true — registers with complete registry', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, true);
+  const a = await makeNode({ which: 'A', port: 3397, peerUrls: [], registry, identity: idA, allowNonRaTls: true });
+  const b = await makeNode({ which: 'B', port: 3398, peerUrls: ['wss://127.0.0.1:3397'], registry, identity: idB, allowNonRaTls: true });
+  try {
+    await a.start();
+    await b.start();
+    const okA = await waitFor(() => a._peerWsMap.size > 0, 8000);
+    const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
+    assert.ok(okA && okB, `both sides registered via the gate (A=${okA}, B=${okB})`);
+  } finally {
+    a.stop(); b.stop();
+  }
+});
+
+test('PQC gate: allowNonRaTls=true does not bypass the gate — no registration when the registry lacks entries', async () => {
+  const idA = makeIdentity('A');
+  const idB = makeIdentity('B');
+  const registry = makeRegistryStub({ A: idA, B: idB }, false);
+  const a = await makeNode({ which: 'A', port: 3399, peerUrls: [], registry, identity: idA, allowNonRaTls: true });
+  const b = await makeNode({ which: 'B', port: 3400, peerUrls: ['wss://127.0.0.1:3399'], registry, identity: idB, allowNonRaTls: true });
+  try {
     await a.start();
     await b.start();
     await sleep(3000);

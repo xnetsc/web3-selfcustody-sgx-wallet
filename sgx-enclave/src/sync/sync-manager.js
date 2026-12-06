@@ -136,17 +136,18 @@ export class SyncManager {
         this._ratlsMandatory = !!(this._cert && this._key &&
             this.raTlsOptions && !this.raTlsOptions.allowNonRaTls);
 
-        // PQC 声明门：注入了 PQC 身份与合约客户端、且处于强制模式时，
-        // 注册前的身份验证改走 PQC 声明（见 _tryPeerAttestation）：对端在
-        // 连接建立后第一时间发来声明（绑定其证书公钥哈希），本端验签并以
-        // 合约生效登记比对度量与公钥，通过才完成注册。证书本身只作传输
-        // 层加密与声明绑定对象，不再验其中的 Quote。
-        this.pqcIdentity = options.pqcIdentity || null;
-        // 有 PQC 身份且处于强制模式时，声明门是必选而非可选：门武装不
-        // 起来（缺合约客户端查不了登记、证书公钥哈希算不出）时不回落
-        // 到 Quote 验证，门直接拒绝一切注册（fail-closed，见
+        // PQC 声明门：只要本节点持有 PQC 身份，RA-TLS 连接上的注册前
+        // 身份验证就必走 PQC 声明（见 _tryPeerAttestation），与
+        // allowNonRaTls 无关——有 PQC 时它在 RA-TLS 里不是可选的：
+        // 对端在连接建立后第一时间发来声明（绑定其证书公钥哈希），本端
+        // 验签并以合约生效登记比对度量与公钥，通过才完成注册。证书本身
+        // 只作传输层加密与声明绑定对象，不再验其中的 Quote；没有 PQC
+        // 身份时才走原 Quote 验证。
+        // 门武装不起来（缺合约客户端查不了登记、证书公钥哈希算不出）
+        // 时不回落到 Quote 验证，门直接拒绝一切注册（fail-closed，见
         // _makeAttestationGate 对 _pqcGateBroken 的处理）。
-        this._pqcGateRequired = !!(this._ratlsMandatory && this.pqcIdentity);
+        this.pqcIdentity = options.pqcIdentity || null;
+        this._pqcGateRequired = !!this.pqcIdentity;
         this._pqcGateEnabled = this._pqcGateRequired;
         this._pqcGateBroken = false;
         this._ownCertPubKeyHash = null;
@@ -154,7 +155,7 @@ export class SyncManager {
             this._pqcGateBroken = true;
             console.error('[SyncManager] PQC attestation required but contract client unavailable: peer registration will be rejected');
         }
-        if (this._pqcGateEnabled && !this._pqcGateBroken) {
+        if (this._pqcGateEnabled && !this._pqcGateBroken && this._cert) {
             try {
                 this._ownCertPubKeyHash = certPublicKeyHash(this._cert);
             } catch (err) {
@@ -661,6 +662,9 @@ export class SyncManager {
         });
     }
 
+    // 原 RA-TLS 证书 Quote 验证：本节点持有 PQC 身份时走不到这里（声明
+    // 门必选，见构造函数）。此路径保留不删，只在无 PQC 身份时使用；
+    // 待 SGX 证明自身支持 PQC 后，可在此重新启用证书证明验证。
     async _verifyPeerCert(tlsSocket, role) {
         const peerCert = tlsSocket.getPeerCertificate(true);
         if (!peerCert || !peerCert.subject) {
