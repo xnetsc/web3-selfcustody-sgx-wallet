@@ -212,11 +212,11 @@ test('PQC gate: after registration, pin-check completes over the TLS channel', a
   }
 });
 
-test('TLS layer: the sync handshake negotiates the hybrid PQ group X25519MLKEM768 when the stack supports it', async () => {
+test('TLS layer: with PQC certificates the handshake negotiates the hybrid PQ group by stack default — no app-side group config anywhere', async () => {
   const { createSecureContext } = await import('node:tls');
   let supported = true;
   try { createSecureContext({ ecdhCurve: 'X25519MLKEM768' }); } catch { supported = false; }
-  if (!supported) return; // 旧运行时无此组：机密性由门内 ML-KEM 会话层保证，不在此断言
+  if (!supported) return; // 栈连混合组都没有：这种运行时也做不出 PQC 证书，不在此断言
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);

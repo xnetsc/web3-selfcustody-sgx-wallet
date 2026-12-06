@@ -7,8 +7,9 @@
  * 嵌的声明经合约生效登记核对（签名、度量、公钥哈希）并校验其绑定
  * 哈希等于本证书公钥（SPKI DER）的 SHA256，与原 Quote 以
  * REPORTDATA 绑证书公钥是同一位置、同一语义，只是证明换成 PQC 的。
- * 证书密钥本身也用 ML-DSA-65：握手中的 CertificateVerify 由它签，
- * 密钥交换走 TLS 1.3 混合组 X25519MLKEM768（运行时支持时）。
+ * 证书密钥本身也用 ML-DSA-65：握手中的 CertificateVerify 由它签。
+ * 密钥交换就是 TLS 自己的，没有 TLS 之外的密钥协商：能承载
+ * ML-DSA 证书的栈默认协商混合组 X25519MLKEM768。
  *
  * ML-DSA 证书要求 TLS 栈认识 ML-DSA（OpenSSL 3.5+ / Node 24+）；
  * isPqcRatlsSupported() 做一次真实生成+加载探测，不支持的运行时

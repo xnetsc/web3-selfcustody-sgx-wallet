@@ -7,8 +7,9 @@
  *      度量被改都不过；
  *   3. 旧 ECDSA 证书（含 Gramine 形态的 Quote 扩展）提取不到声明，
  *      不会被误认成 PQC 证书；
- *   4. 两张 PQC 证书能完成双向 TLS 1.3 握手并协商出混合组
- *      X25519MLKEM768，服务端能从对端证书里提取声明。
+ *   4. 两张 PQC 证书能完成双向 TLS 1.3 握手，不设任何组配置、
+ *      栈默认就协商出混合组 X25519MLKEM768，服务端能从对端证书
+ *      里提取声明。
  *
  * 运行: node --test test-integration/ratls-cert.test.mjs
  */
@@ -102,7 +103,7 @@ test('PQC cert: mutual TLS 1.3 handshake negotiates the hybrid group; server ext
 
   let peerDecl = null;
   const server = tls.createServer(
-    { cert: a.certPem, key: a.keyPem, requestCert: true, rejectUnauthorized: false, ecdhCurve: 'X25519MLKEM768' },
+    { cert: a.certPem, key: a.keyPem, requestCert: true, rejectUnauthorized: false },
     (sock) => {
       peerDecl = extractEmbeddedDeclaration(sock.getPeerCertificate(true).raw);
       sock.end();
@@ -112,7 +113,7 @@ test('PQC cert: mutual TLS 1.3 handshake negotiates the hybrid group; server ext
   await new Promise((res) => server.listen(0, '127.0.0.1', res));
   const client = tls.connect({
     port: server.address().port, host: '127.0.0.1',
-    cert: b.certPem, key: b.keyPem, rejectUnauthorized: false, ecdhCurve: 'X25519MLKEM768',
+    cert: b.certPem, key: b.keyPem, rejectUnauthorized: false,
   });
   await new Promise((res, rej) => { client.once('secureConnect', res); client.once('error', rej); });
   assert.equal(client.getProtocol(), 'TLSv1.3');

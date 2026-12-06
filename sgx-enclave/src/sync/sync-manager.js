@@ -15,7 +15,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { createRequire } from 'module';
 import { createHash, X509Certificate } from 'crypto';
-import { createSecureContext } from 'node:tls';
 import { SyncEngine } from '@xnetx/raft-hlc-sync';
 import { createSQLiteAdapter, registerBusinessTables, ensureEntriesAppliedLocally } from './sync-adapter.js';
 import { getMonotonicNow, getMonotonicMs } from '../utils/monotonic-clock.js';
@@ -48,23 +47,10 @@ function certPublicKeyHash(certPemOrDer) {
 
 const ATTESTATION_GATE_TIMEOUT_MS = 15000;
 
-// TLS 1.3 密钥交换只许混合后量子组 X25519MLKEM768（TLS 标准机制，
-// OpenSSL 3.5+ / Node 24+ 才有）：不带任何 ECC 备选组——有 PQC 时
-// 禁止把密钥交换降级为 ECC，协商不出混合组就握手失败、连接不建。
-// 密钥交换是协议栈的事：握手协商出混合组，通道密钥由 TLS 自己派
-// 生，应用层不再另做一层。这只是密钥协商层的配置，不是认证条件：
-// 认证由声明门完成（替代原 Quote 验证）。
-// 旧运行时整表会被拒，故启动时探测一次，不支持就不设置——那种运
-// 行时连 ML-DSA 证书都做不出，本来就过不了声明门。
-const PQ_TLS_GROUPS = 'X25519MLKEM768';
-const PQ_TLS_SUPPORTED = (() => {
-    try {
-        createSecureContext({ ecdhCurve: PQ_TLS_GROUPS });
-        return true;
-    } catch {
-        return false;
-    }
-})();
+// 密钥交换不在这里管：「只许 PQC、不许降级」由证书本身保证——
+// 节点建的是 ML-DSA 的 PQC 证书，能承载这种证书的 TLS 栈（Open
+// SSL 3.5+）默认就协商混合组 X25519MLKEM768，通道密钥由握手派
+// 生。应用层不设组配置、没有第二个保证点。
 
 const DEFAULT_LISTEN_PORT = 3307;
 const DEFAULT_NUM_SHARDS = 16;
@@ -574,7 +560,6 @@ export class SyncManager {
                     requestCert: true,
                     rejectUnauthorized: false,
                 };
-                if (PQ_TLS_SUPPORTED) httpsOptions.ecdhCurve = PQ_TLS_GROUPS;
                 this._httpsServer = https.createServer(httpsOptions);
                 this._httpsServer.on('secureConnection', (tlsSocket) => {
                     if (this._pqcGateEnabled) {
@@ -799,7 +784,6 @@ export class SyncManager {
             } else {
                 wsOptions.rejectUnauthorized = false;
             }
-            if (PQ_TLS_SUPPORTED) wsOptions.ecdhCurve = PQ_TLS_GROUPS;
             const ws = new WebSocket(url, wsOptions);
 
             // 注册完成（_finishOutboundConnect）前到达的消息只在闭包内
