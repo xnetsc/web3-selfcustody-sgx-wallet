@@ -189,7 +189,7 @@ test('PQC gate: allowNonRaTls=true does not bypass the gate — no registration 
   }
 });
 
-test('PQC gate: registration establishes a sealed ML-KEM session and pin-check completes over it', async () => {
+test('PQC gate: after registration, pin-check completes over the TLS channel', async () => {
   const idA = makeIdentity('A');
   const idB = makeIdentity('B');
   const registry = makeRegistryStub({ A: idA, B: idB }, true);
@@ -202,17 +202,11 @@ test('PQC gate: registration establishes a sealed ML-KEM session and pin-check c
     const okB = await waitFor(() => b._peerWsMap.size > 0, 8000);
     assert.ok(okA && okB, 'both sides registered');
 
-    // 双方连接上都挂了密封会话，且方向密钥交叉一致（同一份 KEM 秘密派生）
-    const wsA = [...a._peerWsMap.values()][0];
-    const wsB = [...b._peerWsMap.values()][0];
-    assert.ok(wsA._pqcSession && wsB._pqcSession, 'PQC session attached on both ends');
-    assert.ok(wsA._pqcSession.sendKey.equals(wsB._pqcSession.recvKey), 'A send key == B recv key');
-    assert.ok(wsA._pqcSession.recvKey.equals(wsB._pqcSession.sendKey), 'A recv key == B send key');
-
-    // pin-check 与其 ack 都走密封信封：能完成即证明密封通道双向可用
+    // 注册后业务消息直接走 TLS 通道（密钥交换是协议栈的事）：pin-check
+    // 与其 ack 能完成即证明通道双向可用
     const pinA = await waitFor(() => a._pinCheckedPeers.size > 0, 8000);
     const pinB = await waitFor(() => b._pinCheckedPeers.size > 0, 8000);
-    assert.ok(pinA && pinB, `pin-check completed over the sealed channel (A=${pinA}, B=${pinB})`);
+    assert.ok(pinA && pinB, `pin-check completed (A=${pinA}, B=${pinB})`);
   } finally {
     a.stop(); b.stop();
   }
